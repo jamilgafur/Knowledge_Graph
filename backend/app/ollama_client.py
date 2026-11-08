@@ -1,0 +1,119 @@
+"""Every LLM/embedding call in the system goes through here — that's the audit story."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import httpx
+
+from . import config
+from .audit import llm_run
+
+_timeout = httpx.Timeout(300.0, connect=10.0)
+
+
+def _sync_post(url: str, payload: dict) -> dict:
+    with httpx.Client(timeout=_timeout) as client:
+        r = client.post(url, json=payload)
+        r.raise_for_status()
+        return r.json()
+
+
+async def _post(url: str, payload: dict) -> dict:
+    # transient connection errors happen when ollama swaps/reloads models under VRAM pressure
+    last_err: Exception | None = None
+    for attempt, backoff in ((0, 2), (1, 5), (2, 10)):
+        try:
+            async with httpx.AsyncClient(timeout=_timeout) as client:
+                r = await client.post(url, json=payload)
+                r.raise_for_status()
+                return r.json()
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout) as e:
+            last_err = e
+            await asyncio.sleep(backoff * (attempt + 1))
+        except (RuntimeError, httpx.HTTPError):
+            # async httpx needs a running loop on some paths; fall back to sync off-thread
+            ret = await asyncio.to_thread(_sync_post, url, payload)
+            return ret
+    raise last_err  # type: ignore[misc]
+
+
+async def chat(
+    prompt: str,
+    purpose: str,
+    subject: str = "",
+    system: str = "",
+    temperature: float = 0.2,
+    model: str | None = None,
+) -> str:
+    cfg = config.get()
+    model = model or cfg["models"]["chat"]
+    url = cfg["ollama_url"].rstrip("/") + "/api/generate"
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "system": system,
+        "stream": False,
+        "options": {"temperature": temperature},
+    }
+    t0 = time.time()
+    resp = await _post(url, payload)
+    latency = int((time.time() - t0) * 1000)
+    text = resp.get("response", "")
+    llm_run(
+        model,
+        purpose,
+        prompt if system == "" else f"[system]\n{system}\n[prompt]\n{prompt}",
+        text,
+        resp.get("prompt_eval_count", 0),
+        resp.get("eval_count", 0),
+        latency,
+        subject,
+    )
+    return text
+
+
+async def embed(texts: list[str], purpose: str = "embed", subject: str = "") -> list[list[float]]:
+    cfg = config.get()
+    model = cfg["models"]["embed"]
+    url = cfg["ollama_url"].rstrip("/") + "/api/embed"
+    t0 = time.time()
+    try:
+        resp = await _post(url, {"model": model, "input": texts})
+    except Exception as e:
+        # degrade to FTS-only retrieval etc. instead of failing the whole call site
+        llm_run(
+            model,
+            "embed_error",
+            f"<{len(texts)} texts>",
+            f"ERROR {e}",
+            0,
+            0,
+            int((time.time() - t0) * 1000),
+            subject,
+        )
+        return []
+    latency = int((time.time() - t0) * 1000)
+    llm_run(
+        model,
+        purpose,
+        f"<{len(texts)} texts, {sum(len(t) for t in texts)} chars>",
+        f"<{len(resp.get('embeddings', []))} embeddings>",
+        0,
+        resp.get("prompt_eval_count", 0),
+        latency,
+        subject,
+    )
+    return resp.get("embeddings", [])
+
+
+async def health() -> dict:
+    cfg = config.get()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(cfg["ollama_url"].rstrip("/") + "/api/tags")
+            models = [m["name"] for m in r.json().get("models", [])]
+        return {"ok": True, "available_models": models}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}

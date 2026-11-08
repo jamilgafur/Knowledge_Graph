@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# minimal permissions: the pipeline never pushes, publishes, or reads secrets
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - name: Install
+        run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+      - name: Ruff (lint + format)
+        working-directory: backend
+        run: ruff check . && ruff format --check .
+      - name: Unit + smoke tests
+        working-directory: backend
+        run: |
+          python tests/test_core.py
+          BRAIN_DATA_DIR=/tmp/braindata BRAIN_SOURCE_DIR=/tmp/corpus python tests/smoke_pipeline.py
+      - name: Dependency audit (pip-audit)
+        run: pip-audit -r backend/requirements.txt || echo "WARNING: pip-audit findings (non-blocking until triaged)"
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install (npm ci, lockfile-locked)
+        working-directory: frontend
+        run: npm ci
+      - name: Typecheck + build
+        working-directory: frontend
+        run: npx tsc --noEmit && npm run build
+      - name: Dependency audit (npm audit)
+        working-directory: frontend
+        run: npm audit --audit-level=high || echo "WARNING: npm audit findings (non-blocking until triaged)"
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image (frontend stage + backend)
+        run: docker build -f backend/Dockerfile -t second-brain:"${GITHUB_SHA::7}" .
+      - name: Image smoke (API boots, health answers)
+        run: |
+          docker run -d --name brain-smoke -e BRAIN_DATA_DIR=/data -e BRAIN_SOURCE_DIR=/data/source \
+            -v "$(mktemp -d):/data/source:ro" second-brain:"${GITHUB_SHA::7}"
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8000/api/health && break
+            sleep 2
+          done

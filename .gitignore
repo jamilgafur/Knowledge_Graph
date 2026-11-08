@@ -1,0 +1,50 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Node / frontend ---
+node_modules/
+dist/
+*.tsbuildinfo
+.npm/
+.npm-cache/
+
+# --- Runtime data (never commit the brain) ---
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# --- Local environment & secrets ---
+.env
+.env.*
+!.env.example
+
+# --- IDE / editor ---
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# --- OS noise ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs & temp ---
+*.log
+tmp/
+*.tmp
+
+# --- Docker ---
+# (compose mounts ./papers read-only; it IS part of the repo as a demo corpus)

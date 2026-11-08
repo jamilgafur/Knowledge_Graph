@@ -1,0 +1,68 @@
+// Tiny fetch wrapper; backend serves API and frontend on the same origin.
+const BASE = '/api';
+
+async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(BASE + path, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`${method} ${path} → ${res.status}`);
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  get: <T>(path: string) => req<T>('GET', path),
+  post: <T>(path: string, body?: unknown) => req<T>('POST', path, body),
+  put: <T>(path: string, body?: unknown) => req<T>('PUT', path, body),
+  del: <T>(path: string) => req<T>('DELETE', path),
+};
+
+export interface Job { id: string; kind: string; status: string; progress: number; error?: string }
+export interface FileEntry { path: string; type: string; size: number; status: 'new' | 'indexed' | 'changed' | 'stale'; sha256: string; note_slug?: string }
+export interface NoteListItem { slug: string; title: string; summary: string; tags: string[]; created_at: string; level: 0 | 1; parent: string | null }
+export interface NoteTag { name: string; confidence: number; rationale: string; actor: string }
+export interface NoteDetail {
+  slug: string; title: string; summary: string; body_md: string;
+  level: 0 | 1;
+  parent: { slug: string; title: string } | null;
+  children: { slug: string; title: string; summary: string }[];
+  tags: NoteTag[];
+  backlinks: { slug: string; title: string; kind: string }[];
+  source: { path: string; page_count: number; sha256: string };
+}
+export interface GraphData {
+  nodes: { id: string; title: string; tags: string[]; degree: number; level: 0 | 1; parent: string | null }[];
+  links: { source: string; target: string; kind: 'wikilink' | 'semantic'; weight: number }[];
+}
+export interface SearchResult { note_slug: string; title: string; snippet: string; page: number; path: string; score: number }
+export interface Tag { name: string; description: string; created_by: 'user' | 'model'; note_count: number; pending_count: number }
+export interface Citation { n: number; note_slug: string; path: string; page: number; snippet: string }
+export interface ChatResponse { session_id: string; answer: string; citations: Citation[] }
+export interface AuditData { rows: AuditRow[]; total: number }
+export interface AuditRow { id: number; ts: string; actor: string; action: string; subject: string; payload: unknown }
+export interface Settings { models: { chat: string; embed: string }; threshold_semantic_edge: number; retag_shortlist: number; scan_interval_sec: number }
+export interface Stats { files: number; notes: number; chunks: number; tags: number; edges: number; llm_runs: number; audit_events: number }
+// Not in the stated contract — assumed list endpoint so pending proposals can be rendered.
+export interface Proposal { note_slug: string; name: string; confidence?: number; rationale?: string }
+
+export const drill = (slugs: string[]) => api.post<{ job_id: string }>('/notes/drill', { slugs });
+
+// Swipe review of tag suggestions.
+export interface ReviewCard {
+  note: { slug: string; title: string; summary: string; level: 0 | 1; tags: string[]; pending_tags: string[] };
+  suggestion: { name: string; reason: string; source: 'proposal' | 'llm' };
+}
+export interface ReviewBody { note_slug: string; suggestion: string; reason: string; action: 'accept' | 'reject' }
+export interface ReviewRow { id: number; ts: string; note_slug: string; suggestion: string; reason: string; action: 'accept' | 'reject'; undone: 0 | 1 }
+
+export const nextCard = (exclude: string[]) =>
+  api.get<ReviewCard | { empty: true }>(`/review/next${exclude.length ? `?exclude=${exclude.map(encodeURIComponent).join(',')}` : ''}`);
+export const reviewSwipe = (body: ReviewBody) => api.post<{ ok: boolean; tag: string }>('/review', body);
+export const reviewUndo = () =>
+  api.post<{ ok: boolean; undone?: string; note?: string; action?: string; message?: string }>('/review/undo', {});
+export const reviewHistory = (limit = 50, offset = 0) =>
+  api.get<{ rows: ReviewRow[]; total: number }>(`/review/history?limit=${limit}&offset=${offset}`);
+
+export const fmtSize = (n: number) =>
+  n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;

@@ -1,0 +1,75 @@
+"""Hybrid retrieval: FTS5 + vector, merged with reciprocal rank fusion."""
+
+from __future__ import annotations
+
+import json
+
+from . import db
+from .ollama_client import embed
+
+RRF_K = 60
+
+
+async def search(
+    query: str, tags: list[str] | None = None, ftype: str | None = None, limit: int = 20
+) -> list[dict]:
+    fts_ranked = _fts(query, limit * 3)
+    vec_ranked = await _vec(query, limit * 3)
+    scores: dict[int, float] = {}
+    for rank, cid in enumerate(fts_ranked):
+        scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)
+    for rank, cid in enumerate(vec_ranked):
+        scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)
+    if not scores:
+        return []
+    top_ids = sorted(scores, key=scores.get, reverse=True)[: limit * 2]
+    rows = _hydrate(top_ids, tags, ftype)[:limit]
+    return rows
+
+
+def _fts(query: str, limit: int) -> list[int]:
+    terms = " OR ".join(f'"{t}"' for t in query.split() if len(t) > 1)
+    if not terms:
+        return []
+    rows = db.q("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?", (terms, limit))
+    return [r["rowid"] for r in rows]
+
+
+async def _vec(query: str, limit: int) -> list[int]:
+    if not db.vec_enabled():
+        return []
+    vecs = await embed([query], purpose="embed", subject="search")
+    if not vecs:
+        return []
+    with db.conn() as c:
+        rows = c.execute(
+            "SELECT rowid FROM vec_chunks WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+            (json.dumps(vecs[0]), limit),
+        ).fetchall()
+    return [r["rowid"] for r in rows]
+
+
+def _hydrate(chunk_ids: list[int], tags: list[str] | None, ftype: str | None) -> list[dict]:
+    if not chunk_ids:
+        return []
+    marks = ",".join("?" * len(chunk_ids))
+    params: list = list(chunk_ids)
+    sql = (
+        f"SELECT c.id AS chunk_id, c.text, c.page, n.slug AS note_slug, n.title,"
+        f" f.path, f.type FROM chunks c"
+        f" JOIN files f ON f.id=c.file_id"
+        f" LEFT JOIN notes n ON n.file_id=c.file_id AND n.stale=0"
+        f" WHERE c.id IN ({marks})"
+    )
+    if ftype:
+        sql += " AND f.type=?"
+        params.append(ftype)
+    if tags:
+        sql += (
+            f" AND n.id IN (SELECT nt.note_id FROM note_tags nt JOIN tags t ON t.id=nt.tag_id"
+            f" WHERE t.name IN ({','.join('?' * len(tags))}) AND nt.pending=0)"
+        )
+        params += tags
+    order = {cid: i for i, cid in enumerate(chunk_ids)}
+    rows = sorted(db.q(sql, params), key=lambda r: order.get(r["chunk_id"], 9999))
+    return [{**dict(r), "snippet": r["text"][:280], "score": 0} for r in rows]

@@ -1,0 +1,9 @@
+.git
+node_modules
+dist
+papers
+corpus
+data
+*.db
+.venv
+__pycache__
