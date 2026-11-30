@@ -79,6 +79,8 @@ def submit(kind: str, payload: dict | None = None) -> str:
         (job_id, user, kind, json.dumps(payload or {})),
     )
     audit("user", f"job_submit:{kind}", job_id, payload or {})
+    # daemon thread per job: nothing to join at shutdown — main.startup marks the orphans
+    # 'interrupted' on the next boot
     threading.Thread(target=_run, args=(job_id, kind, payload or {}, user), daemon=True).start()
     return job_id
 
@@ -88,7 +90,7 @@ def _run(job_id: str, kind: str, payload: dict, user: str) -> None:
     db.grun("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
     try:
         assert _runner, "no job runner registered"
-        asyncio.run(_runner(kind, payload, Job(job_id)))
+        asyncio.run(_runner(kind, payload, Job(job_id)))  # fresh event loop per thread: jobs stay independent
         db.grun(
             "UPDATE jobs SET status='done', progress=1.0, finished_at=datetime('now') WHERE id=?",
             (job_id,),

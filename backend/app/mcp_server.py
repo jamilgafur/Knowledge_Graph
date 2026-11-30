@@ -293,7 +293,7 @@ async def handle(req: dict) -> str | None:
             },
         )
     if method in ("notifications/initialized", "notifications/cancelled"):
-        return None
+        return None  # JSON-RPC notifications carry no id: replying to one breaks the protocol
     if method == "ping":
         return reply(rid, {})
     if method == "tools/list":
@@ -340,6 +340,7 @@ async def main() -> None:
     reader = sys.stdin
     out = sys.stdout
     while True:
+        # readline() blocks: run it off the event loop so handle()'s awaits still work
         line = await loop.run_in_executor(None, reader.readline)
         if not line:
             break

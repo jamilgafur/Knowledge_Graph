@@ -136,7 +136,7 @@ def _ocr_pixmap(page) -> str:
     import os
     import tempfile
 
-    pix = page.get_pixmap(dpi=200)
+    pix = page.get_pixmap(dpi=200)  # 200 dpi is enough for tesseract; render+OCR time scales with pixels
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         pix.save(f.name)
     try:
@@ -150,6 +150,9 @@ def _norm_date(raw: str) -> str:
     s = str(raw or "").strip()
     if s.startswith("D:"):
         s = s[2:]
+    # PDF 'D:YYYYMMDDHHmmSS+02'00'' and ISO forms both start with YYYYMMDD: the first 8
+    # digits are the date. Anything ambiguous ('06/07/2017') fails the year gate below
+    # instead of being guessed at.
     digits = re.sub(r"\D", "", s)[:8]
     if len(digits) == 8:
         y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:8])

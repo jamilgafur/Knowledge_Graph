@@ -22,7 +22,7 @@ async def search(
     vec_ranked = await _vec(query, limit * 3)
     scores: dict[int, float] = {}
     for rank, cid in enumerate(fts_ranked):
-        scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)  # rank+1: enumerate is 0-based, RRF ranks start at 1
+        scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)  # rank+1: RRF ranks are 1-based
     for rank, cid in enumerate(vec_ranked):
         scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)
     if not scores:
@@ -89,6 +89,7 @@ def _hydrate(
         )
         params += tags
     order = {cid: i for i, cid in enumerate(chunk_ids)}
+    # SQL IN() returns table order: re-sort to the fused ranking
     rows = sorted(db.q(sql, params), key=lambda r: order.get(r["chunk_id"], 9999))
     return [
         {**dict(r), "snippet": r["text"][:280], "score": round(scores.get(r["chunk_id"], 0), 5)} for r in rows
