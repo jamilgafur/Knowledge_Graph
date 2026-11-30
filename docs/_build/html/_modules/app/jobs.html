@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="../../">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>app.jobs &#8212; second-brain  documentation</title>
+    <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=5ecbeea2" />
+    <link rel="stylesheet" type="text/css" href="../../_static/basic.css?v=b08954a9" />
+    <link rel="stylesheet" type="text/css" href="../../_static/alabaster.css?v=27fed22d" />
+    <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+   
+  <link rel="stylesheet" href="../../_static/custom.css" type="text/css" />
+  
+
+  
+  
+
+  </head><body>
+  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          
+
+          <div class="body" role="main">
+            
+  <h1>Source code for app.jobs</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""DB-backed job queue in the global DB (jobs are tagged with their user).</span>
+<span class="sd">Threads instead of Redis: resumable, inspectable, zero services."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">traceback</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">uuid</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Coroutine</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">.</span><span class="w"> </span><span class="kn">import</span> <span class="n">db</span><span class="p">,</span> <span class="n">identity</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.audit</span><span class="w"> </span><span class="kn">import</span> <span class="n">audit</span>
+
+<span class="n">_runner</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">dict</span><span class="p">,</span> <span class="s2">"Job"</span><span class="p">],</span> <span class="n">Coroutine</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="n">Any</span><span class="p">,</span> <span class="kc">None</span><span class="p">]]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+<span class="n">_cancel</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+
+
+<div class="viewcode-block" id="Job">
+<a class="viewcode-back" href="../../api.html#app.jobs.Job">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">Job</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Handle the worker thread uses to report progress and notice cancellation for one job."""</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">"""Bind to the jobs row id — progress/cancel state is looked up by it."""</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">id</span> <span class="o">=</span> <span class="n">job_id</span>
+
+<div class="viewcode-block" id="Job.progress">
+<a class="viewcode-back" href="../../api.html#app.jobs.Job.progress">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">progress</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">pct</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">message</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Overwrite progress (0..1) and message on the job row; the SSE endpoint polls these</span>
+<span class="sd">        fields every second."""</span>
+        <span class="n">db</span><span class="o">.</span><span class="n">grun</span><span class="p">(</span><span class="s2">"UPDATE jobs SET progress=?, message=? WHERE id=?"</span><span class="p">,</span> <span class="p">(</span><span class="nb">round</span><span class="p">(</span><span class="n">pct</span><span class="p">,</span> <span class="mi">4</span><span class="p">),</span> <span class="n">message</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">id</span><span class="p">))</span></div>
+
+
+<div class="viewcode-block" id="Job.check_cancelled">
+<a class="viewcode-back" href="../../api.html#app.jobs.Job.check_cancelled">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">check_cancelled</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Raise CancelledError if cancel() was requested; the flag is one-shot, so the raised</span>
+<span class="sd">        error marks the cancellation as noticed."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">id</span> <span class="ow">in</span> <span class="n">_cancel</span><span class="p">:</span>
+            <span class="n">_cancel</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">id</span><span class="p">)</span>
+            <span class="k">raise</span> <span class="n">CancelledError</span><span class="p">()</span></div>
+</div>
+
+
+
+<div class="viewcode-block" id="CancelledError">
+<a class="viewcode-back" href="../../api.html#app.jobs.CancelledError">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">CancelledError</span><span class="p">(</span><span class="ne">Exception</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Raised inside a job when the user cancels it; _run records status='cancelled' for it."""</span></div>
+
+
+
+<div class="viewcode-block" id="register">
+<a class="viewcode-back" href="../../api.html#app.jobs.register">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Install the async runner (pipeline.dispatch) every job executes through; set once at startup."""</span>
+    <span class="k">global</span> <span class="n">_runner</span>
+    <span class="n">_runner</span> <span class="o">=</span> <span class="n">fn</span></div>
+
+
+
+<div class="viewcode-block" id="submit">
+<a class="viewcode-back" href="../../api.html#app.jobs.submit">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">submit</span><span class="p">(</span><span class="n">kind</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">payload</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Queue a job for the current user and start it on a daemon thread; returns the job id.</span>
+<span class="sd">    Dedupe rules: a full scan/reindex joins the running full one (targeted path jobs always run,</span>
+<span class="sd">    their id must mean their file), and a retag joins the running job with the identical payload —</span>
+<span class="sd">    so re-ingesting a hot tag cannot stack retag jobs."""</span>
+    <span class="n">user</span> <span class="o">=</span> <span class="n">identity</span><span class="o">.</span><span class="n">current_user</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"scan"</span><span class="p">,</span> <span class="s2">"reindex"</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">payload</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"paths"</span><span class="p">):</span>
+        <span class="c1"># full scans dedupe to the running one; targeted ingests (upload/reindex) always run —</span>
+        <span class="c1"># their job id must mean their file. Torn edge sets are prevented by the ingest lock</span>
+        <span class="c1"># in pipeline.dispatch. NOT LIKE excludes targeted jobs from matching.</span>
+        <span class="n">running</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">gone</span><span class="p">(</span>
+            <span class="s2">"SELECT id FROM jobs WHERE user_slug=? AND kind IN ('scan','reindex')"</span>
+            <span class="s2">" AND status IN ('queued','running') AND payload_json NOT LIKE '%</span><span class="se">\"</span><span class="s2">paths</span><span class="se">\"</span><span class="s2">%'"</span><span class="p">,</span>
+            <span class="p">(</span><span class="n">user</span><span class="p">,),</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">running</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">running</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"retag"</span><span class="p">:</span>
+        <span class="c1"># one retag per tag at a time: a hot tag can be submitted on every ingest</span>
+        <span class="n">running</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">gone</span><span class="p">(</span>
+            <span class="s2">"SELECT id FROM jobs WHERE user_slug=? AND kind='retag' AND status IN ('queued','running')"</span>
+            <span class="s2">" AND payload_json=?"</span><span class="p">,</span>
+            <span class="p">(</span><span class="n">user</span><span class="p">,</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">payload</span> <span class="ow">or</span> <span class="p">{})),</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">running</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">running</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]</span>
+    <span class="n">job_id</span> <span class="o">=</span> <span class="n">uuid</span><span class="o">.</span><span class="n">uuid4</span><span class="p">()</span><span class="o">.</span><span class="n">hex</span><span class="p">[:</span><span class="mi">12</span><span class="p">]</span>
+    <span class="n">db</span><span class="o">.</span><span class="n">grun</span><span class="p">(</span>
+        <span class="s2">"INSERT INTO jobs(id, user_slug, kind, payload_json) VALUES (?,?,?,?)"</span><span class="p">,</span>
+        <span class="p">(</span><span class="n">job_id</span><span class="p">,</span> <span class="n">user</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">payload</span> <span class="ow">or</span> <span class="p">{})),</span>
+    <span class="p">)</span>
+    <span class="n">audit</span><span class="p">(</span><span class="s2">"user"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"job_submit:</span><span class="si">{</span><span class="n">kind</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">job_id</span><span class="p">,</span> <span class="n">payload</span> <span class="ow">or</span> <span class="p">{})</span>
+    <span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">(</span><span class="n">target</span><span class="o">=</span><span class="n">_run</span><span class="p">,</span> <span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="n">job_id</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">payload</span> <span class="ow">or</span> <span class="p">{},</span> <span class="n">user</span><span class="p">),</span> <span class="n">daemon</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="o">.</span><span class="n">start</span><span class="p">()</span>
+    <span class="k">return</span> <span class="n">job_id</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_run</span><span class="p">(</span><span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">kind</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">payload</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">user</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">identity</span><span class="o">.</span><span class="n">current_user</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="n">user</span><span class="p">)</span>  <span class="c1"># threads don't inherit the request context</span>
+    <span class="n">db</span><span class="o">.</span><span class="n">grun</span><span class="p">(</span><span class="s2">"UPDATE jobs SET status='running' WHERE id=?"</span><span class="p">,</span> <span class="p">(</span><span class="n">job_id</span><span class="p">,))</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">assert</span> <span class="n">_runner</span><span class="p">,</span> <span class="s2">"no job runner registered"</span>
+        <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">_runner</span><span class="p">(</span><span class="n">kind</span><span class="p">,</span> <span class="n">payload</span><span class="p">,</span> <span class="n">Job</span><span class="p">(</span><span class="n">job_id</span><span class="p">)))</span>
+        <span class="n">db</span><span class="o">.</span><span class="n">grun</span><span class="p">(</span>
+            <span class="s2">"UPDATE jobs SET status='done', progress=1.0, finished_at=datetime('now') WHERE id=?"</span><span class="p">,</span>
+            <span class="p">(</span><span class="n">job_id</span><span class="p">,),</span>
+        <span class="p">)</span>
+        <span class="n">audit</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"job_done:</span><span class="si">{</span><span class="n">kind</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">job_id</span><span class="p">)</span>
+    <span class="k">except</span> <span class="n">CancelledError</span><span class="p">:</span>
+        <span class="n">db</span><span class="o">.</span><span class="n">grun</span><span class="p">(</span><span class="s2">"UPDATE jobs SET status='cancelled', finished_at=datetime('now') WHERE id=?"</span><span class="p">,</span> <span class="p">(</span><span class="n">job_id</span><span class="p">,))</span>
+        <span class="n">audit</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"job_cancelled:</span><span class="si">{</span><span class="n">kind</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">job_id</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+        <span class="n">db</span><span class="o">.</span><span class="n">grun</span><span class="p">(</span>
+            <span class="s2">"UPDATE jobs SET status='error', error=?, finished_at=datetime('now') WHERE id=?"</span><span class="p">,</span>
+            <span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="se">\n</span><span class="si">{</span><span class="n">traceback</span><span class="o">.</span><span class="n">format_exc</span><span class="p">()[</span><span class="o">-</span><span class="mi">1500</span><span class="p">:]</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">job_id</span><span class="p">),</span>
+        <span class="p">)</span>
+        <span class="n">audit</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"job_error:</span><span class="si">{</span><span class="n">kind</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">job_id</span><span class="p">,</span> <span class="p">{</span><span class="s2">"error"</span><span class="p">:</span> <span class="nb">str</span><span class="p">(</span><span class="n">e</span><span class="p">)})</span>
+
+
+<div class="viewcode-block" id="cancel">
+<a class="viewcode-back" href="../../api.html#app.jobs.cancel">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">cancel</span><span class="p">(</span><span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">user</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Flag a queued/running job for cancellation — the runner raises CancelledError at its next</span>
+<span class="sd">    check_cancelled(). False when the job is already finished or belongs to another user."""</span>
+    <span class="n">row</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">gone</span><span class="p">(</span><span class="s2">"SELECT status FROM jobs WHERE id=? AND user_slug=?"</span><span class="p">,</span> <span class="p">(</span><span class="n">job_id</span><span class="p">,</span> <span class="n">user</span><span class="p">))</span>
+    <span class="k">if</span> <span class="n">row</span> <span class="ow">and</span> <span class="n">row</span><span class="p">[</span><span class="s2">"status"</span><span class="p">]</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"queued"</span><span class="p">,</span> <span class="s2">"running"</span><span class="p">):</span>
+        <span class="n">_cancel</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">job_id</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="kc">False</span></div>
+
+
+
+<div class="viewcode-block" id="get">
+<a class="viewcode-back" href="../../api.html#app.jobs.get">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">get</span><span class="p">(</span><span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">user</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The job row (status, progress, message, error) as a dict if it is the user's, else None."""</span>
+    <span class="n">row</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">gone</span><span class="p">(</span><span class="s2">"SELECT * FROM jobs WHERE id=? AND user_slug=?"</span><span class="p">,</span> <span class="p">(</span><span class="n">job_id</span><span class="p">,</span> <span class="n">user</span><span class="p">))</span>
+    <span class="k">return</span> <span class="nb">dict</span><span class="p">(</span><span class="n">row</span><span class="p">)</span> <span class="k">if</span> <span class="n">row</span> <span class="k">else</span> <span class="kc">None</span></div>
+
+</pre></div>
+
+          </div>
+          
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+<h1 class="logo"><a href="../../index.html">second-brain</a></h1>
+
+
+
+<p class="blurb">self-evolving knowledge graph for research papers</p>
+
+
+
+
+<p>
+<iframe src="https://ghbtns.com/github-btn.html?user=second-brain&repo=second-brain&type=watch&count=true&size=large&v=2"
+  allowtransparency="true" frameborder="0" scrolling="0" width="200px" height="35px"></iframe>
+</p>
+
+
+
+
+
+
+<search id="searchbox" style="display: none" role="search">
+    <div class="searchformwrapper">
+    <form class="search" action="../../search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script><h3>Navigation</h3>
+<p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../tutorial.html">Tutorial: from a pile of papers to a literature review</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../performance.html">Efficiency notes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api.html">API reference</a></li>
+</ul>
+
+<div class="relations">
+<h3>Related Topics</h3>
+<ul>
+  <li><a href="../../index.html">Documentation overview</a><ul>
+  <li><a href="../index.html">Module code</a><ul>
+  </ul></li>
+  </ul></li>
+</ul>
+</div>
+
+
+
+
+
+
+
+
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="footer">
+      &#169;2026.
+      
+      |
+      Powered by <a href="https://www.sphinx-doc.org/">Sphinx 9.1.1</a>
+      &amp; <a href="https://alabaster.readthedocs.io">Alabaster 1.0.0</a>
+      
+    </div>
+
+    
+
+    
+  </body>
+</html>

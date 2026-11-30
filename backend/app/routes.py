@@ -6,67 +6,244 @@ import asyncio
 import csv
 import io
 import json
+import os
+import sqlite3
+import tarfile
+import tempfile
+from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from . import adapt, config, db, identity, organize, retrieval
 from . import chat as chatmod
-from . import config, db, organize, retrieval
+from . import domain as domainmod
 from . import jobs as jobmod
 from . import tags as tagmod
 from .audit import audit
+from .ingest.extractors import doc_date
+from .ingest.scanner import safe_upload_name, unique_upload_name
 from .ollama_client import health as ollama_health
 
 api = APIRouter(prefix="/api")
 
 
 class ScanBody(BaseModel):
+    """POST /scan body: optional paths (folder-relative) + folder_id; both absent = full rescan."""
+
     paths: Optional[list[str]] = None
+    folder_id: Optional[int] = None
+
+
+class UserBody(BaseModel):
+    """POST /users and /projects body: slug is the identity (and data dir name), display_name is cosmetic."""
+
+    slug: str
+    display_name: str = ""
+
+
+class FolderBody(BaseModel):
+    """POST /folders body: display name + a path relative to the mounted sources root ('.' = that root)."""
+
+    name: str = ""
+    path: str = "."  # relative to the mounted sources root
 
 
 class TagBody(BaseModel):
+    """POST /tags body: new tag name (cleaned to [a-z0-9-]) plus the meaning the retag LLM judges by."""
+
     name: str
     description: str = ""
 
 
 class TagUpdate(BaseModel):
+    """PUT /tags/{name} body: replacement description (re-tagging re-judges every note against it)."""
+
     description: str = ""
 
 
 class NoteTagBody(BaseModel):
+    """POST /notes/{slug}/tags body: tag name to attach, created on the spot when it is new."""
+
     name: str
 
 
 class SearchBody(BaseModel):
+    """POST /search body: query text plus optional tag names and a file-type filter."""
+
     query: str
     tags: Optional[list[str]] = None
     type: Optional[str] = None
 
 
 class ChatBody(BaseModel):
+    """POST /chat body: the user message; pass session_id to continue a chat, omit it to start one."""
+
     session_id: Optional[str] = None
     message: str
 
 
 class ReindexBody(BaseModel):
+    """POST /files/reindex body: one file's folder-relative path (folder_id disambiguates same names)."""
+
     path: str
+    folder_id: Optional[int] = None
 
 
 class OrganizeApplyBody(BaseModel):
+    """POST /organize/apply body: proposal ids to apply; empty/omitted applies every pending proposal."""
+
     ids: Optional[list[int]] = None
 
 
 class DrillBody(BaseModel):
+    """POST /notes/drill body: slugs of the notes to decompose into part notes."""
+
     slugs: list[str]
 
 
 class ReviewBody(BaseModel):
+    """POST /review body: one swipe — the suggestion shown, why, and action accept|reject."""
+
     note_slug: str
     suggestion: str
     reason: str = ""
     action: str  # accept | reject
+
+
+# ---------- users / folders ----------
+
+
+@api.get("/users")
+def list_users():
+    """Every user as {slug, display_name, created_at} (identity tagging, not authentication)."""
+    return identity.list_users()
+
+
+@api.post("/users")
+def create_user(body: UserBody):
+    """Register a user and create their data dir + empty brain; 400 on a bad slug or a duplicate."""
+    try:
+        identity.create_user(body.slug, body.display_name)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    db.init()  # apply schema to the new user's DB (idempotent for the rest)
+    audit("user", "user_create", body.slug)
+    return {"slug": body.slug, "display_name": body.display_name}
+
+
+@api.delete("/users/{slug}")
+def delete_user(slug: str, confirm: str = ""):
+    """Delete the user and ALL their data. Requires ?confirm=<slug>; 400 without it or for 'default'."""
+    if confirm != slug:
+        raise HTTPException(400, f"pass ?confirm={slug} to delete this user and ALL their data")
+    try:
+        identity.delete_user(slug)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    db._paths.pop(slug, None)
+    audit("user", "user_delete", slug)
+    return {"ok": True}
+
+
+# ---------- projects ----------
+# The product concept is a project (an isolated brain), not a user: thin aliases over the
+# handlers above. The DB column stays user_slug; only the surface changes.
+
+
+@api.get("/projects")
+def list_projects():
+    """Every project (an isolated brain) as {slug, display_name, created_at} — the user rows."""
+    return identity.list_users()
+
+
+@api.post("/projects")
+def create_project(body: UserBody):
+    """Create a project; alias of POST /users (400 on a bad or duplicate slug)."""
+    return create_user(body)
+
+
+@api.delete("/projects/{slug}")
+def delete_project(slug: str, confirm: str = ""):
+    """Delete a project and ALL its data; ?confirm=<slug> required (400 otherwise)."""
+    return delete_user(slug, confirm)
+
+
+@api.get("/folders")
+def list_folders():
+    """The current user's source folders: id, name, root and last_scan_at."""
+    return identity.folders_for()
+
+
+@api.post("/folders")
+def add_folder(body: FolderBody):
+    """Register a folder under the sources root (path is relative to it) and return its row;
+    400 if the path escapes the root or is not a directory."""
+    try:
+        row = identity.add_folder(identity.current_user.get(), body.name, body.path)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    audit("user", "folder_add", row["root"], {"name": row["name"]})
+    return row
+
+
+@api.delete("/folders/{fid}")
+def remove_folder(fid: int):
+    """Unregister a folder; its files go stale and its notes follow (history is kept — re-adding
+    the folder re-scans fresh). 404 when the folder is not this user's."""
+    user = identity.current_user.get()
+    folder = identity.folder_by_id(fid, user)
+    if not folder:
+        raise HTTPException(404, "folder not found")
+    identity.remove_folder(user, fid)
+    # keep history: files go stale (re-adding the folder re-scans fresh), notes follow
+    db.run("UPDATE files SET status='stale' WHERE folder_id=?", (fid,))
+    db.run("UPDATE notes SET stale=1 WHERE file_id IN (SELECT id FROM files WHERE folder_id=?)", (fid,))
+    audit("user", "folder_remove", folder["root"])
+    return {"ok": True}
+
+
+@api.get("/backup")
+def backup():
+    """Consistent snapshot of the user's whole brain (SQLite backup API for the db, then tar.gz)."""
+    user = identity.current_user.get()
+    udir = identity.user_dir(user)
+
+    def gen():
+        tmp = tempfile.NamedTemporaryFile(prefix="brain-backup-", suffix=".db", delete=False)
+        tmp.close()
+        try:
+            with db.conn() as src:
+                dst = sqlite3.connect(tmp.name)
+                src.backup(dst)  # online-consistent copy, safe while WAL is live
+                dst.close()
+            with tempfile.TemporaryFile() as buf:
+                with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                    tar.add(tmp.name, arcname="brain.db")
+                    # folder/user registry lives in global.db (shared); snapshot just this
+                    # user's rows as JSON so a restore can re-register their folders
+                    reg = json.dumps({"user": user, "folders": identity.folders_for(user)}).encode()
+                    ti = tarfile.TarInfo("folders.json")
+                    ti.size = len(reg)
+                    tar.addfile(ti, io.BytesIO(reg))
+                    for side in ("vault", "uploads", "organized", "config.toml"):
+                        p = udir / side
+                        if p.exists():
+                            tar.add(p, arcname=side)
+                buf.seek(0)
+                while chunk := buf.read(1 << 20):
+                    yield chunk
+        finally:
+            os.unlink(tmp.name)
+
+    name = f"second-brain-{user}.tar.gz"
+    return StreamingResponse(
+        gen(),
+        media_type="application/gzip",
+        headers={"Content-Disposition": f"attachment; filename={name}"},
+    )
 
 
 # ---------- health / stats / settings ----------
@@ -74,6 +251,7 @@ class ReviewBody(BaseModel):
 
 @api.get("/health")
 async def health():
+    """Liveness + version + ollama status: ok, ready (configured models pulled yet) and the model list."""
     from . import __version__
 
     oh = await ollama_health()
@@ -82,6 +260,8 @@ async def health():
 
 @api.get("/stats")
 def stats():
+    """Row counts in this brain: files, notes, chunks, tags, edges, llm_runs, audit_events."""
+
     def c(table):
         return db.one(f"SELECT COUNT(*) AS n FROM {table}")["n"]
 
@@ -98,17 +278,21 @@ def stats():
 
 @api.get("/settings")
 def get_settings():
+    """The public subset of this user's config: models, thresholds, scan interval, graph layout."""
     return config.public_settings()
 
 
 @api.put("/settings")
 def put_settings(body: dict):
+    """Merge and persist settings to the user's TOML and return the changed subset; 400 on an
+    unknown key, a wrong type or a value outside an enum."""
     try:
         cfg = config.patch(body)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     audit("user", "settings_change", "", body)
-    return {k: cfg[k] for k in ("models", "threshold_semantic_edge", "retag_shortlist", "scan_interval_sec")}
+    keys = ("models", "threshold_semantic_edge", "retag_shortlist", "scan_interval_sec", "graph_layout")
+    return {k: cfg[k] for k in keys}
 
 
 # ---------- jobs ----------
@@ -116,17 +300,27 @@ def put_settings(body: dict):
 
 @api.post("/scan")
 def scan(body: ScanBody | None = None):
+    """Queue a scan job and return {job_id}; without paths it is a full rescan (deduped to a
+    running one), with paths it ingests exactly those files."""
     return {"job_id": jobmod.submit("scan", (body or ScanBody()).dict(exclude_none=True))}
 
 
 @api.get("/jobs")
 def list_jobs(limit: int = 20):
-    return [dict(r) for r in db.q("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))]
+    """This user's jobs, newest first (up to limit): id, kind, status, progress, message, error."""
+    return [
+        dict(r)
+        for r in db.gq(
+            "SELECT * FROM jobs WHERE user_slug=? ORDER BY created_at DESC LIMIT ?",
+            (identity.current_user.get(), limit),
+        )
+    ]
 
 
 @api.get("/jobs/{job_id}")
 def get_job(job_id: str):
-    j = jobmod.get(job_id)
+    """One job's row (kind, status, progress 0..1, message, error); 404 if unknown or another user's."""
+    j = jobmod.get(job_id, identity.current_user.get())
     if not j:
         raise HTTPException(404, "job not found")
     return j
@@ -134,16 +328,21 @@ def get_job(job_id: str):
 
 @api.post("/jobs/{job_id}/cancel")
 def cancel_job(job_id: str):
-    if not jobmod.cancel(job_id):
+    """Ask a queued/running job to stop (it halts at its next checkpoint); 400 when already done."""
+    if not jobmod.cancel(job_id, identity.current_user.get()):
         raise HTTPException(400, "job not cancellable")
     return {"ok": True}
 
 
 @api.get("/jobs/{job_id}/events")
 async def job_events(job_id: str):
+    """Server-sent events: {progress, message, status} once a second until the job finishes
+    (capped ~100 min); an unknown job emits an error event and closes."""
+    user = identity.current_user.get()
+
     async def stream():
         for _ in range(6000):  # ~100 min max
-            j = jobmod.get(job_id)
+            j = jobmod.get(job_id, user)
             if not j:
                 yield 'data: {"error": "not found"}\n\n'
                 return
@@ -160,21 +359,84 @@ async def job_events(job_id: str):
 
 
 @api.get("/files")
-def list_files():
-    return [
-        dict(r)
-        for r in db.q(
-            "SELECT f.path, f.type, f.size, f.status, f.sha256, f.error, n.slug AS note_slug"
-            " FROM files f LEFT JOIN notes n ON n.file_id=f.id AND n.stale=0 ORDER BY f.path"
+def list_files(folder_id: Optional[int] = None):
+    """Every file (optionally one folder): path, type, size, status, sha256, error and the slug
+    of its current note (null until indexed)."""
+    folders = {f["id"]: f["name"] for f in identity.folders_for()}
+    where, params = (" WHERE f.folder_id=?", (folder_id,)) if folder_id else ("", ())
+    rows = db.q(
+        "SELECT f.path, f.folder_id, f.type, f.size, f.status, f.sha256, f.error,"
+        " n.slug AS note_slug"
+        " FROM files f LEFT JOIN notes n ON n.file_id=f.id AND n.stale=0" + where + " ORDER BY f.path",
+        params,
+    )
+    return [{**dict(r), "folder": folders.get(r["folder_id"], "?")} for r in rows]
+
+
+@api.get("/files/duplicates")
+def file_duplicates():
+    """Content-identical files grouped by sha256 (stale copies excluded); each group lists
+    folder + path per copy."""
+    folders = {f["id"]: f["name"] for f in identity.folders_for()}
+    rows = db.q(
+        "SELECT sha256, folder_id, path FROM files WHERE status!='stale' AND sha256 IN"
+        " (SELECT sha256 FROM files WHERE status!='stale' GROUP BY sha256 HAVING COUNT(*)>1)"
+        " ORDER BY sha256, path"
+    )
+    groups: dict[str, list] = {}
+    for r in rows:
+        groups.setdefault(r["sha256"], []).append(
+            {"folder": folders.get(r["folder_id"], "?"), "path": r["path"]}
         )
-    ]
+    return [{"sha256": k, "files": v} for k, v in groups.items()]
+
+
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+
+
+@api.post("/files/upload")
+async def upload_file(file: UploadFile):
+    """Save into the user's uploads folder and ingest it like a scanned file."""
+    try:
+        name = safe_upload_name(file.filename or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    folder = identity.ensure_uploads_folder(identity.current_user.get())
+    name = unique_upload_name(Path(folder["root"]), name)  # never replace an earlier upload
+    dest = Path(folder["root"]) / name
+    tmp = dest.with_name(dest.name + ".part")  # .part is ignored by the scanner walk
+    size = 0
+    try:
+        with open(tmp, "wb") as out:
+            while chunk := await file.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f"file exceeds {MAX_UPLOAD_BYTES >> 20} MB")
+                out.write(chunk)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    audit("user", "file_upload", name, {"size": size, "folder": folder["name"]})
+    return {
+        "job_id": jobmod.submit("scan", {"paths": [name], "folder_id": folder["id"]}),
+        "path": name,
+        "folder_id": folder["id"],
+    }
 
 
 @api.post("/files/reindex")
 def reindex(body: ReindexBody):
-    if not db.one("SELECT id FROM files WHERE path=?", (body.path,)):
+    """Queue a re-ingest of one known file and return {job_id}; 404 for an unknown path."""
+    if body.folder_id:
+        row = db.one(
+            "SELECT id, folder_id FROM files WHERE folder_id=? AND path=?", (body.folder_id, body.path)
+        )
+    else:
+        row = db.one("SELECT id, folder_id FROM files WHERE path=? LIMIT 1", (body.path,))
+    if not row:
         raise HTTPException(404, "unknown file path")
-    return {"job_id": jobmod.submit("reindex", {"paths": [body.path]})}
+    return {"job_id": jobmod.submit("reindex", {"paths": [body.path], "folder_id": row["folder_id"]})}
 
 
 # ---------- notes / graph ----------
@@ -182,6 +444,8 @@ def reindex(body: ReindexBody):
 
 @api.get("/notes")
 def list_notes():
+    """Current (non-stale) notes: slug, title, summary, level, created_at, parent slug and the
+    accepted tag names, ordered by level then newest."""
     rows = db.q(
         "SELECT n.slug, n.title, n.summary, n.level, n.created_at,"
         " p.slug AS parent,"
@@ -195,15 +459,18 @@ def list_notes():
 
 @api.post("/notes/drill")
 def drill_notes(body: DrillBody):
+    """Queue a drill job decomposing the given notes into part notes (duplicates drill once);
+    404 listing any unknown slug."""
     found = (
         db.q(f"SELECT slug FROM notes WHERE slug IN ({','.join('?' * len(body.slugs))})", body.slugs)
         if body.slugs
         else []
     )
-    if len(found) != len(body.slugs):
+    if {r["slug"] for r in found} != set(body.slugs):
         unknown = sorted(set(body.slugs) - {r["slug"] for r in found})
         raise HTTPException(404, f"unknown slugs: {unknown}")
-    return {"job_id": jobmod.submit("drill", {"slugs": body.slugs})}
+    slugs = list(dict.fromkeys(body.slugs))  # a duplicated slug drills once, not twice
+    return {"job_id": jobmod.submit("drill", {"slugs": slugs})}
 
 
 # ---------- review (swipe) ----------
@@ -211,6 +478,8 @@ def drill_notes(body: DrillBody):
 
 @api.get("/review/next")
 async def review_next(exclude: Optional[str] = None):
+    """Next review card — the oldest pending tag proposal first, else an LLM suggestion —
+    skipping exclude (comma-separated slugs) and recently reviewed notes; {empty: true} when done."""
     from . import review
 
     return await review.next_card([s for s in (exclude or "").split(",") if s])
@@ -218,6 +487,8 @@ async def review_next(exclude: Optional[str] = None):
 
 @api.post("/review")
 def review_record(body: ReviewBody):
+    """Record one swipe: accept links the tag (creating it if needed), reject removes it;
+    undoable via /review/undo. 400 on a bad action or unknown note."""
     from . import review
 
     try:
@@ -228,6 +499,7 @@ def review_record(body: ReviewBody):
 
 @api.post("/review/undo")
 def review_undo():
+    """Undo the most recent swipe from its snapshot; ok=false when there is nothing to undo."""
     from . import review
 
     return review.undo()
@@ -235,6 +507,7 @@ def review_undo():
 
 @api.get("/review/history")
 def review_history(limit: int = Query(50, le=200), offset: int = 0):
+    """Swipes, newest first, paged by limit (max 200) and offset, with the running total."""
     from . import review
 
     return review.history(limit, offset)
@@ -242,6 +515,8 @@ def review_history(limit: int = Query(50, le=200), offset: int = 0):
 
 @api.get("/notes/{slug}")
 def get_note(slug: str):
+    """Full note: body markdown, accepted tags with confidence/rationale, backlinks, parent +
+    children, and source provenance (path, sha256, page count). 404 when unknown."""
     n = db.one(
         "SELECT n.*, f.path AS src_path, f.sha256, f.meta_json FROM notes n"
         " LEFT JOIN files f ON f.id=n.file_id WHERE n.slug=?",
@@ -249,6 +524,7 @@ def get_note(slug: str):
     )
     if not n:
         raise HTTPException(404, "note not found")
+    adapt.record("view", [slug])
     from .ingest.linker import backlinks
 
     meta = json.loads(n["meta_json"] or "{}")
@@ -283,9 +559,14 @@ def get_note(slug: str):
 
 @api.get("/graph")
 def graph(tag: Optional[str] = None):
+    """Graph payload {nodes, links} for the client. Nodes carry tags, level, parent, degree and
+    a resolved date (metadata date > mtime > created_at); ?tag= limits nodes to one tag, and
+    links are only the edges whose both endpoints are included."""
     note_sql = (
-        "SELECT n.id, n.slug, n.title, n.level, p.slug AS parent"
-        " FROM notes n LEFT JOIN notes p ON p.id=n.parent_id WHERE n.stale=0"
+        "SELECT n.id, n.slug, n.title, n.level, n.created_at, p.slug AS parent,"
+        " f.meta_json, f.mtime"
+        " FROM notes n LEFT JOIN notes p ON p.id=n.parent_id LEFT JOIN files f ON f.id=n.file_id"
+        " WHERE n.stale=0"
     )
     params: list = []
     if tag:
@@ -322,10 +603,23 @@ def graph(tag: Optional[str] = None):
             "level": n["level"] or 0,
             "parent": n["parent"],
             "degree": degrees.get(n["id"], 0),
+            "date": doc_date(n["meta_json"], n["mtime"] or 0, n["created_at"] or ""),
         }
         for n in notes
     ]
     return {"nodes": nodes, "links": links}
+
+
+@api.post("/graph/evolve")
+def graph_evolve():
+    """Run the self-evolution pass now instead of waiting for the watcher's timer."""
+    return {"job_id": jobmod.submit("evolve", {})}
+
+
+@api.get("/domain")
+def domain_overview(limit: int = 50):
+    """The corpus map: documents + dates, breakdown facets, key ideas, connections, tags."""
+    return domainmod.overview(limit)
 
 
 # ---------- search ----------
@@ -333,7 +627,16 @@ def graph(tag: Optional[str] = None):
 
 @api.post("/search")
 async def search(body: SearchBody):
-    return await retrieval.search(body.query, tags=body.tags, ftype=body.type)
+    """Hybrid full-text + semantic search; returns chunk hits with snippet, score, note slug,
+    file path and page. tags/type narrow the results. Every search leaves usage signals."""
+    rows = await retrieval.search(body.query, tags=body.tags, ftype=body.type)
+    adapt.record(
+        "search_hit",
+        [r["note_slug"] for r in rows if r.get("note_slug")],
+        session=adapt.norm_query(body.query),
+        query=body.query,
+    )
+    return rows
 
 
 # ---------- tags ----------
@@ -341,6 +644,7 @@ async def search(body: SearchBody):
 
 @api.get("/tags")
 def list_tags():
+    """Tags with description and accepted/pending note counts, most-used first."""
     return [
         dict(r)
         for r in db.q(
@@ -355,6 +659,7 @@ def list_tags():
 
 @api.get("/tags/proposals")
 def list_proposals():
+    """Pending (unreviewed) tag proposals: note slug, note title, tag name."""
     return [
         dict(r)
         for r in db.q(
@@ -366,12 +671,16 @@ def list_proposals():
 
 @api.post("/tags")
 def create_tag(body: TagBody):
+    """Create a tag and queue a corpus-wide retag job that re-judges it against every note;
+    returns {name, retag_job_id}."""
     name, job_id = tagmod.create_tag(body.name, body.description)
     return {"name": name, "retag_job_id": job_id}
 
 
 @api.put("/tags/{name}")
 def update_tag_ep(name: str, body: TagUpdate):
+    """Replace a tag's description and queue a retag under the new meaning; 404 for unknown
+    tags. Returns {name, retag_job_id}."""
     if not db.one("SELECT id FROM tags WHERE name=?", (name,)):
         raise HTTPException(404, "tag not found")
     _, job_id = tagmod.update_tag(name, body.description)
@@ -380,24 +689,29 @@ def update_tag_ep(name: str, body: TagUpdate):
 
 @api.delete("/tags/{name}")
 def delete_tag_ep(name: str):
+    """Delete a tag and all its note links (cascade)."""
     tagmod.delete_tag(name)
     return {"ok": True}
 
 
 @api.post("/tags/proposals/{note_slug}/{name}/accept")
 def accept_proposal(note_slug: str, name: str):
+    """Confirm a pending tag proposal: the link becomes user-accepted (pending=0)."""
     tagmod.resolve_proposal(note_slug, name, accept=True)
     return {"ok": True}
 
 
 @api.post("/tags/proposals/{note_slug}/{name}/reject")
 def reject_proposal(note_slug: str, name: str):
+    """Drop a pending tag proposal (confirmed links survive this)."""
     tagmod.resolve_proposal(note_slug, name, accept=False)
     return {"ok": True}
 
 
 @api.post("/notes/{slug}/tags")
 def add_note_tag(slug: str, body: NoteTagBody):
+    """Attach a tag to one note now (created if new) without a corpus-wide retag; 404 for
+    unknown notes. Returns the cleaned {name}."""
     if not db.one("SELECT id FROM notes WHERE slug=?", (slug,)):
         raise HTTPException(404, "note not found")
     return {"name": tagmod.add_note_tag(slug, body.name)}
@@ -405,6 +719,7 @@ def add_note_tag(slug: str, body: NoteTagBody):
 
 @api.delete("/notes/{slug}/tags/{name}")
 def remove_note_tag(slug: str, name: str):
+    """Detach a tag from a note (the tag itself stays in the catalog)."""
     tagmod.remove_note_tag(slug, name)
     return {"ok": True}
 
@@ -414,11 +729,20 @@ def remove_note_tag(slug: str, name: str):
 
 @api.post("/chat")
 async def chat_ep(body: ChatBody):
+    """One RAG chat turn: retrieved context, a grounded answer with [n] citations, and the
+    citations themselves. Continues body.session_id or starts a new chat when omitted."""
     return await chatmod.ask(body.message, body.session_id)
+
+
+@api.get("/chat/sessions")
+def chat_sessions():
+    """Past chat sessions with message counts and last activity, newest first."""
+    return chatmod.session_list()
 
 
 @api.get("/chat/sessions/{sid}")
 def chat_session(sid: str):
+    """One session's messages in order with parsed citations; 404 for unknown sessions."""
     try:
         return chatmod.session_messages(sid)
     except KeyError:
@@ -435,6 +759,8 @@ def audit_list(
     limit: int = Query(100, le=1000),
     offset: int = 0,
 ):
+    """Audit events, newest first, filterable by actor/action and paged (limit ≤ 1000); rows
+    carry parsed payloads alongside the unfiltered total."""
     where, params = "", []
     if actor:
         where += " AND actor=?"
@@ -487,12 +813,15 @@ def audit_export(format: str = "jsonl"):
 
 @api.post("/organize/propose")
 async def organize_propose(count: int = 25):
+    """Ask the LLM for organized destinations for up to count unorganized notes and store them
+    as proposals; returns how many were made."""
     made = await organize.propose(count)
     return {"proposals": made}
 
 
 @api.get("/organize/proposals")
 def organize_proposals():
+    """Pending move proposals: id, src_path, dst_path, rationale (status='proposed' only)."""
     return [
         dict(r)
         for r in db.q(
@@ -504,11 +833,14 @@ def organize_proposals():
 
 @api.post("/organize/apply")
 def organize_apply(body: OrganizeApplyBody):
+    """Queue a job that copies the given proposals (or all pending) into the user's organized/
+    tree — sources are never touched. Returns {job_id}."""
     return {"job_id": jobmod.submit("organize", {"ids": body.ids} if body.ids else {})}
 
 
 @api.post("/organize/proposals/{pid}/reject")
 def organize_reject(pid: int):
+    """Mark one proposal rejected so it will never be applied."""
     db.run("UPDATE file_organization SET status='rejected' WHERE id=?", (pid,))
     audit("user", "organize_reject", str(pid))
     return {"ok": True}

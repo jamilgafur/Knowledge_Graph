@@ -42,6 +42,10 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: 
 .brand { display: flex; align-items: center; gap: 6px; font-weight: 600; padding: 0 6px; }
 .brand a { color: var(--fg); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.userpick { padding: 0 6px; }
+.userpick select { width: 100%; }
+.page h2 { font-size: 15px; margin: 18px 0 6px; text-transform: none; letter-spacing: 0; color: var(--fg); }
+.form.inline { flex-direction: row; flex-wrap: wrap; align-items: end; max-width: none; }
 .dot.ok { background: var(--accent2); }
 .dot.bad { background: var(--danger); }
 .side nav { display: flex; flex-direction: column; gap: 1px; }

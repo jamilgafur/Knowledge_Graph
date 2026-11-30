@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 OCR_MIN_CHARS = 50  # PDF page below this gets OCR (scanned page)
@@ -12,6 +14,8 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
 
 
 def extract(path: Path) -> dict:
+    """Dispatch by extension to the right extractor; unsupported types fall through to plain
+    text. Always returns {title, text, pages, meta} (pages = [(pageno, text)] for citations)."""
     ext = path.suffix.lower()
     if ext == ".pdf":
         return extract_pdf(path)
@@ -25,6 +29,7 @@ def extract(path: Path) -> dict:
 
 
 def extract_plain(path: Path) -> dict:
+    """.md/.txt/.markdown: whole file as one page; title is the first ATX heading, else the stem."""
     text = path.read_text(errors="replace")
     title = path.stem
     if path.suffix.lower() in (".md", ".markdown"):
@@ -35,6 +40,7 @@ def extract_plain(path: Path) -> dict:
 
 
 def extract_html(path: Path) -> dict:
+    """Boilerplate-stripped main text via trafilatura; title from <title>, else the file stem."""
     import trafilatura
 
     raw = path.read_text(errors="replace")
@@ -45,6 +51,8 @@ def extract_html(path: Path) -> dict:
 
 
 def extract_docx(path: Path) -> dict:
+    """Paragraph text (empty paragraphs dropped) as one page; core properties give the title
+    and put author + created date into meta."""
     import docx
 
     d = docx.Document(path)
@@ -59,6 +67,9 @@ def extract_docx(path: Path) -> dict:
 
 
 def extract_pdf(path: Path) -> dict:
+    """Per-page text (page numbers 1-based, kept for citations). Scanned pages — under
+    OCR_MIN_CHARS of embedded text — get tesseract OCR when it is installed; meta records
+    author, page_count, ocr_pages and the PDF creation date."""
     import fitz  # pymupdf
 
     doc = fitz.open(path)
@@ -87,6 +98,8 @@ def extract_pdf(path: Path) -> dict:
 
 
 def extract_image(path: Path) -> dict:
+    """EXIF tags into meta (best-effort) and the whole image OCR'd as one page; text is ''
+    when tesseract is not installed."""
     meta: dict = {}
     try:
         from PIL import Image
@@ -120,9 +133,41 @@ def _ocr_file(path: Path) -> str:
 
 
 def _ocr_pixmap(page) -> str:
+    import os
     import tempfile
 
     pix = page.get_pixmap(dpi=200)
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         pix.save(f.name)
+    try:
         return _ocr_file(Path(f.name))
+    finally:
+        os.unlink(f.name)
+
+
+def _norm_date(raw: str) -> str:
+    """Best-effort 'YYYY-MM-DD' from metadata date strings ('D:20170606..', ISO, '2017/06/06')."""
+    s = str(raw or "").strip()
+    if s.startswith("D:"):
+        s = s[2:]
+    digits = re.sub(r"\D", "", s)[:8]
+    if len(digits) == 8:
+        y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+        if 1000 <= y <= 3000 and 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{m:02d}-{d:02d}"
+    return ""
+
+
+def doc_date(meta_json: str, mtime: float, created_at: str = "") -> str:
+    """A document's date for timeline layout: the metadata creation date (a paper's own
+    date), else file mtime, else the note's creation date. '' if nothing parses."""
+    try:
+        meta = json.loads(meta_json or "{}")
+    except ValueError:
+        meta = {}
+    d = _norm_date(str(meta.get("created", "")))
+    if d:
+        return d
+    if mtime:
+        return datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+    return _norm_date(created_at)

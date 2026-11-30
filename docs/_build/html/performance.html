@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="./">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Efficiency notes &#8212; second-brain  documentation</title>
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=5ecbeea2" />
+    <link rel="stylesheet" type="text/css" href="_static/basic.css?v=b08954a9" />
+    <link rel="stylesheet" type="text/css" href="_static/alabaster.css?v=27fed22d" />
+    <script src="_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="API reference" href="api.html" />
+    <link rel="prev" title="Self-evolution: how the brain grows and adapts" href="self-evolution.html" />
+   
+  <link rel="stylesheet" href="_static/custom.css" type="text/css" />
+  
+
+  
+  
+
+  </head><body>
+  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          
+
+          <div class="body" role="main">
+            
+  <section id="efficiency-notes">
+<h1>Efficiency notes<a class="headerlink" href="#efficiency-notes" title="Link to this heading">¶</a></h1>
+<p>The codebase is optimized the way early console games were: every byte and every
+cycle is budgeted, hot paths are measured before and after, and nothing is added
+that a benchmark cannot justify. <code class="docutils literal notranslate"><span class="pre">scripts/bench_sqlite.py</span></code> reproduces the
+database numbers below.</p>
+<section id="storage-engine">
+<h2>Storage engine<a class="headerlink" href="#storage-engine" title="Link to this heading">¶</a></h2>
+<p>SQLite connection setup (<code class="docutils literal notranslate"><span class="pre">db.conn()</span></code>) applies three pragmas, measured on a
+synthetic brain-shaped corpus (5,000 notes, 50,000 evidence-carrying edges, the
+two hottest query shapes, 200 warm iterations). Absolute numbers vary by machine;
+the delta between rows is the claim:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>pragma stack</p></th>
+<th class="head"><p>median</p></th>
+<th class="head"><p>p95</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>defaults (pre-change)</p></td>
+<td><p>21.06 ms</p></td>
+<td><p>21.44 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">temp_store=MEMORY</span></code></p></td>
+<td><p>20.96 ms</p></td>
+<td><p>21.56 ms</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">+</span> <span class="pre">mmap_size=256MB</span></code></p></td>
+<td><p>15.27 ms</p></td>
+<td><p>15.41 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">+</span> <span class="pre">synchronous=NORMAL</span></code> (as shipped)</p></td>
+<td><p>15.31 ms</p></td>
+<td><p>15.43 ms</p></td>
+</tr>
+</tbody>
+</table>
+<ul class="simple">
+<li><p><strong>mmap 256MB</strong> — reads come from mapped memory instead of read syscalls: the
+~27% hot-query win. This is the RAM-vs-latency trade the stack makes; lower
+<code class="docutils literal notranslate"><span class="pre">mmap_size</span></code> if the box is tight.</p></li>
+<li><p><strong>temp_store=MEMORY</strong> — sort/join scratch stays in RAM, so a query that spills
+never opens or fsyncs a temp file. Neutral on medians, removes the I/O spikes.</p></li>
+<li><p><strong>synchronous=NORMAL</strong> — safe under WAL, skips most fsyncs on the write path.</p></li>
+<li><p><strong>WAL</strong> — readers never block the writer (<code class="docutils literal notranslate"><span class="pre">schema.sql</span></code>).</p></li>
+<li><p><strong>One connection per thread, reused</strong> — opening a connection and loading the
+vec extension per query was the hot-path cost; nested uses share one
+transaction. Think pooled DMA buffers: allocate once, reuse forever.</p></li>
+</ul>
+</section>
+<section id="ingestion-and-api">
+<h2>Ingestion and API<a class="headerlink" href="#ingestion-and-api" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><strong>Hash-based change detection</strong> — a rescan reads hashes, never reprocesses
+unchanged files; a 500-paper folder that has not changed costs one hash pass.</p></li>
+<li><p><strong>Batched embeddings</strong> — chunks go to the embedder in batches, and a failed
+embed marks the file instead of blocking the rest of the corpus.</p></li>
+<li><p><strong>GZip over 1 KB</strong> — graph and notes payloads compress ~5x in flight.</p></li>
+<li><p><strong>Lazy imports</strong> — heavy extractors load per file type on demand.</p></li>
+</ul>
+</section>
+<section id="frontend">
+<h2>Frontend<a class="headerlink" href="#frontend" title="Link to this heading">¶</a></h2>
+<p>Route-level code splitting (<code class="docutils literal notranslate"><span class="pre">React.lazy</span></code>): the first paint loads the shell plus
+the active page, and the force-graph library ships only on the Graph page.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>bundle (production, vite)</p></th>
+<th class="head"><p>before</p></th>
+<th class="head"><p>after</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>initial shell JS</p></td>
+<td><p>426 KB</p></td>
+<td><p>186 KB</p></td>
+</tr>
+<tr class="row-odd"><td><p>per-page chunks</p></td>
+<td><p>(none)</p></td>
+<td><p>0.3–6 KB</p></td>
+</tr>
+<tr class="row-even"><td><p>force-graph lib</p></td>
+<td><p>in shell</p></td>
+<td><p>210 KB, Graph page only</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="container">
+<h2>Container<a class="headerlink" href="#container" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><strong>Multi-stage build</strong> — the node build stage never reaches the runtime image.</p></li>
+<li><p><strong>Digest-pinned bases</strong> — reproducible builds, no surprise layers.</p></li>
+<li><p><strong>``pip –no-cache-dir –no-compile``</strong> — the runtime sets
+<code class="docutils literal notranslate"><span class="pre">PYTHONDONTWRITEBYTECODE=1</span></code>, so pip’s <code class="docutils literal notranslate"><span class="pre">.pyc</span></code> files were dead weight:
+dropping them took the image from 871 MB to 794 MB (-9%).</p></li>
+<li><p><strong>Non-root, one process</strong> — uvicorn runs a single worker; SQLite is the
+concurrency layer (WAL), no extra process pool to feed.</p></li>
+</ul>
+</section>
+<section id="reproducing">
+<h2>Reproducing<a class="headerlink" href="#reproducing" title="Link to this heading">¶</a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>scripts/bench_sqlite.py<span class="w">          </span><span class="c1"># database pragmas</span>
+<span class="nb">cd</span><span class="w"> </span>frontend<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>npm<span class="w"> </span>run<span class="w"> </span>build<span class="w">            </span><span class="c1"># bundle sizes</span>
+docker<span class="w"> </span>build<span class="w"> </span>-f<span class="w"> </span>backend/Dockerfile<span class="w"> </span>-t<span class="w"> </span>brain<span class="w"> </span>.<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>docker<span class="w"> </span>images<span class="w"> </span>brain
+</pre></div>
+</div>
+</section>
+</section>
+
+
+          </div>
+          
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+<h1 class="logo"><a href="index.html">second-brain</a></h1>
+
+
+
+<p class="blurb">self-evolving knowledge graph for research papers</p>
+
+
+
+
+<p>
+<iframe src="https://ghbtns.com/github-btn.html?user=second-brain&repo=second-brain&type=watch&count=true&size=large&v=2"
+  allowtransparency="true" frameborder="0" scrolling="0" width="200px" height="35px"></iframe>
+</p>
+
+
+
+
+
+
+<search id="searchbox" style="display: none" role="search">
+    <div class="searchformwrapper">
+    <form class="search" action="search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script><h3>Navigation</h3>
+<p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="tutorial.html">Tutorial: from a pile of papers to a literature review</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="self-evolution.html">Self-evolution: how the brain grows and adapts</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Efficiency notes</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#storage-engine">Storage engine</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#ingestion-and-api">Ingestion and API</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#frontend">Frontend</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#container">Container</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#reproducing">Reproducing</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="api.html">API reference</a></li>
+</ul>
+
+<div class="relations">
+<h3>Related Topics</h3>
+<ul>
+  <li><a href="index.html">Documentation overview</a><ul>
+      <li>Previous: <a href="self-evolution.html" title="previous chapter">Self-evolution: how the brain grows and adapts</a></li>
+      <li>Next: <a href="api.html" title="next chapter">API reference</a></li>
+  </ul></li>
+</ul>
+</div>
+
+
+
+
+
+
+
+
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="footer">
+      &#169;2026.
+      
+      |
+      Powered by <a href="https://www.sphinx-doc.org/">Sphinx 9.1.1</a>
+      &amp; <a href="https://alabaster.readthedocs.io">Alabaster 1.0.0</a>
+      
+      |
+      <a href="_sources/performance.rst.txt"
+          rel="nofollow">Page source</a>
+    </div>
+
+    
+
+    
+  </body>
+</html>

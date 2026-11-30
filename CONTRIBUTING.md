@@ -14,15 +14,22 @@ Please keep pull requests in that spirit.
 
 ## Core invariants (do not break)
 
-1. **The source folder is read-only.** Nothing may write under `BRAIN_SOURCE_DIR`. All
-   derived data lives in `BRAIN_DATA_DIR` (vault/, db/, organized/).
-2. **Every LLM call goes through `app/ollama_client.chat()` / `embed()`** so the
+1. **Source folders are read-only.** Nothing may write under a folder root
+   (`BRAIN_SOURCES_ROOT`). All derived data lives in `BRAIN_DATA_DIR`
+   (`users/<slug>/vault|organized`, global `db/`).
+2. **User scope is the connection.** Per-user state lives in `/data/users/<slug>/brain.db`,
+   resolved from `identity.current_user`; only users/folders/jobs live in `global.db`
+   (via `db.gq/gone/grun`). Never add cross-Database joins — scope by which DB opens.
+   Background threads must set `identity.current_user` explicitly (threads don't
+   inherit the request context).
+3. **Every LLM call goes through `app/ollama_client.chat()` / `embed()`** so the
    `llm_runs` table stays complete. Never call Ollama directly.
-3. **Every mutation of brain state calls `app/audit.audit()`** (ingest, tags, retag,
+4. **Every mutation of brain state calls `app/audit.audit()`** (ingest, tags, retag,
    review, settings, chat, organize, MCP tool calls).
-4. **Long-running work is a `jobs.submit()` job** — never inline in a request handler.
-5. **Paths crossing a trust boundary are resolved and checked** to stay inside the
-   source directory.
+5. **Long-running work is a `jobs.submit()` job** — never inline in a request handler.
+6. **Paths crossing a trust boundary are resolved and checked** to stay inside their
+   root: folder rel paths under the sources root (`identity.add_folder`), file rel
+   paths under their folder root (`organize.safe_source`).
 
 ### Conventions
 
@@ -33,8 +40,9 @@ Please keep pull requests in that spirit.
 - `note_tags.pending=1` = model proposal awaiting review; `pending=0` = applied
   (`actor` says who: `user` or the model name).
 - Edges are rebuilt (delete + recompute) after each ingest batch — keep it that way.
-- Config is TOML at `/data/config.toml`; `config.patch()` validates keys against
-  `DEFAULTS`; when writing TOML, scalar keys must be written before `[table]` headers.
+- Config is per-user TOML at `users/<slug>/config.toml` over shared `/data/config.toml`;
+  `config.patch()` validates keys against `DEFAULTS`; when writing TOML, scalar keys must
+  be written before `[table]` headers.
 - sqlite-vec must be loaded into **every new connection** (`db.conn()` handles it).
 - Review (swipe) cards: pending proposals first, then LLM suggestions; every swipe records
   to `review_history` with a snapshot for exact undo, and to `audit_log`.
@@ -63,9 +71,11 @@ make up-gpu      # or: make up (CPU-only)
 
 | Check | Command | What it does |
 |---|---|---|
-| Unit + smoke tests | `make verify` | Chunker/scanner/diff/drill-parsing logic, then extraction → DB → FTS → vector pipeline (no LLM) |
-| Lint + format | `make lint` | `ruff check` + `ruff format --check` on the backend |
+| All offline gates | `make verify` | tests + lint + frontend build + docs |
+| Unit + smoke tests | `make test` | Chunker/scanner/diff/drill-parsing logic, then extraction → DB → FTS → vector pipeline (no LLM) |
+| Lint + format | `make lint` | `ruff check` (incl. the D1 docstring gate) + `ruff format --check` on the backend |
 | Frontend type + build | `make fe-build` | `tsc --noEmit` + `vite build` |
+| Docs | `make docs` | Sphinx build with warnings-as-errors (tutorial, architecture, API reference) |
 | Live e2e gates | `./scripts/verify_e2e.sh` | Against a running stack: scan → search → tag/retag → chat citations → audit |
 
 CI runs exactly these (plus dependency audits and the Docker image build), so green locally
@@ -85,11 +95,12 @@ docker logs -f brain-app    # watch
 
 ## Pull request checklist
 
-- [ ] `make verify`, `make lint`, `make fe-build` all pass
+- [ ] `make verify` passes (tests + lint + frontend + docs)
 - [ ] New behavior has a gate (test, e2e check, or an explicit `shortcut:` comment naming its limit)
+- [ ] Public functions/classes carry a docstring that adds information (ruff D1 enforces presence; the docstrings feed the Sphinx API reference and OpenAPI)
 - [ ] New user-facing setting: added to `config.DEFAULTS` + `public_settings()` + Settings page
 - [ ] New LLM purpose strings are descriptive (they appear in `llm_runs.purpose`)
-- [ ] README/AGENTS.md updated if conventions or user-visible behavior changed
+- [ ] README/docs updated if conventions or user-visible behavior changed
 - [ ] No new dependencies (or a justification in the PR description)
 - [ ] CHANGELOG.md updated under `Unreleased`
 

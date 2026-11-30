@@ -2,7 +2,9 @@
 
 # 🧠 second-brain
 
-**Your documents, turned into a connected knowledge graph. Local-first, fully auditable, no cloud.**
+[![CI](https://github.com/jgafur/second-brain/actions/workflows/ci.yml/badge.svg)](https://github.com/jgafur/second-brain/actions/workflows/ci.yml)
+
+**Your documents, turned into a self-evolving knowledge graph. Local-first, fully auditable, no cloud.**
 
 </div>
 
@@ -11,24 +13,61 @@
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/)
 
-Point `second-brain` at a folder of documents. It reads everything — research papers (PDF,
-scans via OCR), notes, office docs, HTML, images with EXIF — and builds an **Obsidian-style
-brain**: one linked note per document, a tag system with LLM re-tagging, hybrid
-full-text + semantic search, and a chat that answers *with citations back to file and page*.
+Point `second-brain` at folders of documents. It reads everything — research papers (PDF,
+scans via OCR), notes, office docs, HTML, images with EXIF — and builds a **self-evolving
+knowledge graph**: one linked note per document, connections between documents discovered by
+a vector index (sqlite-vec), a tag system with LLM re-tagging, hybrid full-text + semantic
+search, and a chat that answers *with citations back to file and page*.
 
-Everything runs on your machine. The source folder is **read-only** (enforced by Docker, not
+The graph evolves on its own. Every ingest and a periodic `evolve` job re-run the connection
+discovery: near-matching passages across documents become edges that carry **both connecting
+quotes and their page numbers** as evidence, so every link can be cited and explained. And
+because the whole graph lives behind a read-only **MCP server**, any LLM client can use your
+brain to find sources and references.
+
+Everything runs on your machine. Source folders are **read-only** (enforced by Docker, not
 by convention). Every decision the LLM makes is written to an append-only audit log.
+Multiple people can share one instance — each gets a fully independent brain.
 
 ---
 
 ## Features
 
-- **Read-only ingestion** — scans a mounted folder, hashes every file, re-processes only what
+- **Read-only ingestion** — scans mounted folders, hashes every file, re-processes only what
   changed. Your originals are never touched.
+- **Projects, not users** — each project is an independent brain (own notes, tags, graph,
+  chats, uploads + settings) selected from a sidebar switcher, with its own knowledge
+  graph; for an LLM, each project is reachable as its own MCP graph (see below). Identity
+  tagging, not authentication — run it on a trusted network.
+- **Multi-folder** — any number of read-only source folders per project (subdirectories of one
+  mounted root), per-folder scans, `.brainignore` excludes, cross-folder duplicate detection.
+- **Uploads** — drop files on the Files page (`POST /api/files/upload` via curl); they land in
+  a per-project `uploads/` folder and are ingested like any scanned file. A name clash never
+  overwrites: `notes.pdf` becomes `notes-1.pdf`, `notes-2.pdf`. Source mounts stay read-only.
+- **Backup** — one click downloads a consistent tar.gz of your whole brain (db + vault +
+  uploads + settings + folder registry). Restore is dropping the files back.
 - **Broad extraction** — PDF (per-page, Tesseract OCR fallback for scans), DOCX, HTML,
   Markdown, plain text, images (OCR + EXIF metadata).
 - **Connected notes** — the LLM synthesizes one note per document, then the system wires up
   explicit `[[wikilinks]]` and semantic-similarity edges into a navigable graph.
+- **Self-evolving graph** — the vector index (sqlite-vec) discovers connections between
+  documents on its own: near-matching passages across files become edges carrying both quotes
+  and page numbers as evidence. Recomputed after every ingest, by a periodic `evolve` job, and
+  on demand via `POST /api/graph/evolve`.
+- **Graph layouts** — force-directed (default) or a chronological timeline (left = older,
+  undated notes at right), set per user as `graph_layout` in Settings. The graph has live
+  physics controls — repulsion, attraction, link distance, gravity, motion decay — that
+  persist per browser.
+- **Multiple knowledge graphs** — register named brains (`/data/brains.toml`), point an LLM
+  at each by name (`python -m app.mcp_server --brain harness`), and generate MCP client
+  config for all of them with `scripts/mcp_config.py`.
+- **Domain map** — `GET /api/domain` / MCP `domain_overview`: one call that lays out a
+  corpus of papers — documents with dates, their breakdown facets, key ideas, the strongest
+  cross-document connections with quotes and pages, and tags.
+- **Self-evolving** — grows from new uploads (auto-breakdown, wholesale link rebuild) and
+  adapts to how it is used: searches, reads and LLM citations forge `usage` edges between
+  notes people keep using together, which fade again when attention moves on
+  (`docs/self-evolution.rst`).
 - **Drill-down** — decompose any note (or a batch) into level-1 "idea" notes that inherit tags
   and link to each other. The graph has a detail slider from clustered overview down to ideas.
 - **Tag system** — create a tag with a description; a re-tag job asks the LLM to confirm each
@@ -37,7 +76,7 @@ by convention). Every decision the LLM makes is written to an append-only audit 
 - **Hybrid search** — FTS5 + vector (sqlite-vec) retrieval, reciprocal rank fusion.
 - **Cited chat** — RAG answers with `[n]` citations resolving to note → file path → page.
 - **MCP server** — expose the brain to any Model Context Protocol client (Claude Desktop,
-  OpenCode, …) as read-only tools.
+  OpenCode, …) as read-only tools, so any LLM can find sources and references in it.
 - **Audit trail** — every LLM call, tag decision, scan, chat and setting change is logged and
   exportable as JSONL/CSV.
 - **Tuned for modest hardware** — runs well on a 6-core CPU + 6GB GPU (see
@@ -57,12 +96,20 @@ by convention). Every decision the LLM makes is written to an append-only audit 
 git clone https://github.com/jgafur/second-brain.git
 cd second-brain
 
-# point at your documents (or use the bundled demo corpus in ./papers)
-export SOURCE_DIR=/path/to/your/documents
+# point at the *parent* of your document folders (or keep the bundled demo in ./papers)
+export SOURCES_ROOT=/path/to/your/documents-root
 
 make up-gpu      # with NVIDIA GPU   (use: make up  for CPU-only)
 make models      # pull LLM + embedding models once (~5 GB)
 ```
+
+The stack is **self-contained**: `make up` starts the brain *and* its own Ollama model server.
+Two optional overrides to set before `make up`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OLLAMA_URL` | in-stack `http://ollama:11434` | point at a remote model server instead (e.g. a GPU box) |
+| `BRAIN_BIND` | `127.0.0.1:8000` | where the UI listens (`0.0.0.0:8000` or a tailnet IP to serve other machines) |
 
 Open **http://localhost:8000**. The first scan starts automatically within a minute
 (or trigger it from the Files page).
@@ -81,18 +128,26 @@ Open **http://localhost:8000**. The first scan starts automatically within a min
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SOURCE_DIR` | `./papers` | Host path of the documents folder (mounted read-only) |
+| `SOURCES_ROOT` | `./papers` | Host path mounted read-only at `/sources`; each source **folder** is a subdirectory of it (declared in Settings) |
+| `SOURCE_DIR` | — | Legacy alias for `SOURCES_ROOT` (still honored) |
 
-### Runtime settings (Settings page or `/data/config.toml`)
+Folders are managed per user in **Settings → Folders** (name + path relative to the root).
+On first boot, the whole root is registered as the `default` folder, so single-folder
+setups behave exactly as before.
+
+### Runtime settings (Settings page; per-project `users/<slug>/config.toml` over `/data/config.toml`)
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `models.chat` | `llama3.1:8b` | Ollama model for synthesis, tagging, chat |
 | `models.embed` | `nomic-embed-text` | Ollama embedding model (768-dim) |
-| `threshold_semantic_edge` | `0.75` | Min cosine similarity for a semantic edge |
+| `threshold_semantic_edge` | `0.75` | Min cosine similarity for a semantic (note-level) edge |
+| `threshold_xdoc_edge` | `0.65` | Min cosine similarity for a cross-document passage link — passage similarity runs lower than note-level, so this bar is lower |
+| `semantic_top_k` | `5` | Similar neighbors considered per note when building edges |
 | `retag_shortlist` | `150` | Max notes the re-tag job asks the LLM about |
 | `scan_interval_sec` | `60` | Watcher rescan interval |
 | `scan_batch_limit` | `50` | Max files ingested per scan pass (rest continues next pass) |
+| `graph_layout` | `force` | Graph arrangement: `force` (physics) or `timeline` (chronological, left = older; dates come from document metadata, else file time) |
 | `chat_top_k` | `8` | Passages retrieved per chat answer |
 | `chunk_chars` / `chunk_overlap` | `2000` / `200` | Retrieval chunking |
 
@@ -109,6 +164,15 @@ Tuned for a 6GB GPU: `OLLAMA_CONTEXT_LENGTH=8192`, `OLLAMA_KV_CACHE_TYPE=q8_0`,
 curl -X POST localhost:8000/api/scan -H 'content-type: application/json' -d '{}'
 ```
 
+### Upload a file
+
+```bash
+curl -X POST localhost:8000/api/files/upload -F 'file=@paper.pdf'
+```
+
+The file lands in the project's `uploads/` folder and is ingested immediately (the response's
+`job_id` tracks progress).
+
 ### Search
 
 ```bash
@@ -121,52 +185,93 @@ curl -X POST localhost:8000/api/search -H 'content-type: application/json' \
 ```bash
 curl -X POST localhost:8000/api/chat -H 'content-type: application/json' \
   -d '{"message":"What 2D/G ratio indicates monolayer graphene? Cite your source."}'
+curl localhost:8000/api/chat/sessions        # past chats, newest activity first
 ```
 
 ### Connect an LLM via MCP
 
-Run inside the running stack so it shares the database:
+MCP (Model Context Protocol) is the standard communicator: any MCP client — Claude
+Desktop, OpenCode, … — can read the brain as tools *and* resources. One server process
+serves one knowledge graph; name the graph and point a client at each:
 
-```jsonc
-// mcp config (Claude Desktop, OpenCode, …)
-"second-brain": {
-  "command": "docker",
-  "args": ["compose", "-f", "compose.yml", "exec", "-T", "brain",
-           "python", "-m", "app.mcp_server"]
-}
+```bash
+python -m app.mcp_server                  # the env-configured brain
+python -m app.mcp_server --brain harness  # any brain named in /data/brains.toml
 ```
 
-Tools: `search`, `read_note`, `get_by_path`, `list_tags`, `backlinks`, `note_context`.
-Every call is audit-logged as `mcp_call`.
+Register every graph once (each entry is a `data_dir` + `user` pair):
+
+```toml
+# /data/brains.toml  (BRAIN_REGISTRY overrides the path)
+[brains.second-brain]
+data_dir = "/data"
+user = "default"
+description = "research papers and notes"
+
+[brains.harness]
+data_dir = "/data/brains/harness"
+user = "default"
+description = "harness project knowledge graph (../harness)"
+```
+
+Then generate client config for **all** graphs in one shot:
+
+```bash
+python scripts/mcp_config.py --command "docker exec -i brain-app python -m app.mcp_server"
+# -> { "mcpServers": { "brain-second-brain": {...}, "brain-harness": {...} } }
+```
+
+Tools: `list_brains`, `domain_overview`, `list_notes`, `search`, `read_note`, `get_by_path`,
+`list_tags`, `backlinks`, `find_connections`, `note_context`. Resources (read without a
+tool call): `brain://manifest` (which graph this is + tools + stats), `brain://notes`
+(note index with facets and dates), `brain://domain` (the corpus map).
+
+`domain_overview` is the fast orientation call for a corpus of papers: documents with
+dates and their breakdown parts (ideas, methods, metrics, related work), key ideas,
+strongest cross-document connections with quotes and pages, and tags — composed from the
+graph itself, no LLM call. `find_connections` returns every source a note connects to and
+*why*, with quotes and page numbers, ready to cite. Every call is audit-logged as `mcp_call`.
 
 ### API
 
 The REST API under `/api` powers the UI and is the simplest way to script the brain:
-`/scan`, `/jobs`, `/files`, `/notes`, `/notes/drill`, `/graph`, `/search`, `/tags`,
-`/review`, `/chat`, `/audit` (JSONL/CSV export), `/organize`, `/settings`, `/stats`, `/health`.
+`/projects`, `/users`, `/folders`, `/scan`, `/jobs`, `/files`, `/files/duplicates`, `/files/upload`,
+`/backup`, `/notes`,
+`/notes/drill`, `/graph`, `/graph/evolve`, `/domain`, `/search`, `/tags`, `/review`, `/chat`,
+`/chat/sessions`, `/audit` (JSONL/CSV
+export), `/organize`, `/settings`, `/stats`, `/health`.
+Every endpoint takes an `X-Brain-Project` header selecting the project (default: `default`;
+the legacy `X-Brain-User` name still works).
 Browse the interactive docs at **http://localhost:8000/docs** (FastAPI OpenAPI).
 
 ## Architecture
 
 ```
-┌─────────────┐   :ro    ┌────────────────────────── brain container ──────────────────────────┐
-│ your folder │──────────▶  watcher ──▶ scanner (sha256 diff) ──▶ extractors (pdf/docx/html/   │
-└─────────────┘          │                                                        md/txt/ocr) │
-                         │   ──▶ chunker ──▶ SQLite (WAL, FTS5, sqlite-vec)                   │
-                         │   ──▶ Ollama (chat + embed) ──▶ notes / vault/*.md / edges / tags  │
+┌──────────────┐   :ro   ┌────────────────────────── brain container ──────────────────────────┐
+│ sources root │─────────▶  watcher ──▶ scanner (sha256 diff) ──▶ extractors (pdf/docx/html/  │
+│ (folders =   │         │                                                        md/txt/ocr) │
+│  subdirs)    │         │   ──▶ chunker ──▶ SQLite per user (WAL, FTS5, sqlite-vec)           │
+└──────────────┘         │   ──▶ Ollama (chat + embed) ──▶ notes / vault/*.md / edges / tags  │
                          │                                                                     │
                          │   FastAPI  ◀──  React SPA (graph, notes, search, chat, review,     │
                          │   /api        audit, settings)        / (static, gzip)              │
                          │   stdio MCP server (mcp_server.py)                                  │
                          └─────────────────────────────────────────────────────────────────────┘
-   volumes: /data/db (brain.db) · /data/vault (markdown notes) · /data/organized (opt. copies)
+   volumes: /data/db (global.db: users/folders/jobs) · /data/users/<slug>/ (brain.db, vault/,
+   organized/, config.toml)  — X-Brain-Project header picks the project per request
 ```
 
 - **backend/** — Python 3.12, FastAPI, SQLite + FTS5 + sqlite-vec, Ollama client.
 - **frontend/** — React + Vite + TypeScript, plain CSS, three runtime deps
   (react, react-router-dom, react-force-graph-2d).
+- Project scope is the SQLite connection: queries run against the active project's DB, so a
+  forgotten filter can never leak across projects.
 - One note per source file (`level 0`); drilled "idea" notes (`level 1`) under it.
-- Edges: explicit wikilinks + top-k semantic neighbors, rebuilt after each ingest batch.
+- Edges: explicit wikilinks + top-k semantic neighbors + vector-discovered cross-document
+  connections (both connecting quotes + pages kept as evidence). Rebuilt after each ingest
+  batch and by the periodic `evolve` job — the graph refines itself with no user action.
+- `compose.yml` runs **brain + ollama** as one stack; `make up-gpu` adds the GPU
+  (`compose.gpu.yml`) for the in-stack model server.
 
 ## Efficiency notes
 
@@ -175,7 +280,13 @@ Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 
 - **GPU offload** — `q8_0` KV cache + explicit 8192 context + single parallel slot put ~70% of
   the 8B model on the GPU (~18 tok/s vs ~7 before). The remaining CPU share is the VRAM wall.
 - **Boot warmup** — both models load into VRAM at container start; no cold first request.
-- **SQLite** — WAL + `synchronous=NORMAL` + 256MB mmap + `executemany` batch inserts.
+- **SQLite** — WAL + `synchronous=NORMAL` + 256MB mmap + `temp_store=MEMORY` +
+  `executemany` batch inserts; the pragma stack is bench-backed (~27% faster hot
+  queries than defaults, see `docs/performance.rst` / `scripts/bench_sqlite.py`).
+- **Frontend** — route-level code splitting: 426KB single bundle → 186KB shell plus
+  0.3–6KB page chunks; the 210KB force-graph library loads only on the Graph page.
+- **Container** — multi-stage build and `pip --no-compile` (dead `.pyc` under
+  `PYTHONDONTWRITEBYTECODE=1`): image 871MB → 794MB.
 - **Transfer** — GZipMiddleware: a 5KB graph payload ships as ~700B over the wire.
 - **OCR** — tesseract `--psm 6` (uniform-block mode, ~30% faster on PDF pages).
 - **Frame budgeting** — scans ingest at most `scan_batch_limit` files per pass; the rest
@@ -186,8 +297,9 @@ Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 
 
 | Symptom | Fix |
 |---|---|
+| Permission error on `/data` after upgrading | Volume predates the non-root container: `docker compose run --rm --user root brain chown -R 1001:1001 /data` |
 | `ollama` health check fails | `docker compose logs ollama`; ensure models pulled (`make models`) |
-| First request is slow | Boot warmup loads models for ~30s after container start; wait or `curl /api/health` |
+| First request is slow | Boot warmup loads models for ~30s after container start; wait or `curl /api/health` — its `ready` field says whether the configured models are pulled yet |
 | Scan reports `error` on a file | Check `docker logs brain-app` for the extractor error; the file auto-retries on the next scan |
 | GPU not used | You're on the CPU compose file — use `make up-gpu`; verify `nvidia-container-toolkit` is installed |
 | Tag re-tag job is slow | It asks the LLM about up to `retag_shortlist` notes; lower it, or narrow the tag description |
@@ -199,11 +311,13 @@ Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 
 See [CONTRIBUTING.md](CONTRIBUTING.md). In short:
 
 ```bash
-make verify        # offline unit + smoke gates (no LLM needed)
-make lint          # ruff check + format check
+make verify        # all offline gates: unit + smoke tests, lint, frontend build, docs
+make docs          # Sphinx site -> docs/_build/html (tutorial + full API reference)
 ./scripts/verify_e2e.sh   # live gates against a running stack
 ```
 
+- [docs/](docs/) — the documentation site: a tutorial (papers → literature review),
+  architecture, efficiency notes (measured), and the generated API reference.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow, core invariants, conventions.
 - [ROADMAP.md](ROADMAP.md) — where this is heading.
 - [CHANGELOG.md](CHANGELOG.md) — release history.

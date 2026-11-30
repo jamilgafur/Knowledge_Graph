@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="./">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>second-brain &#8212; second-brain  documentation</title>
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=5ecbeea2" />
+    <link rel="stylesheet" type="text/css" href="_static/basic.css?v=b08954a9" />
+    <link rel="stylesheet" type="text/css" href="_static/alabaster.css?v=27fed22d" />
+    <script src="_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Tutorial: from a pile of papers to a literature review" href="tutorial.html" />
+   
+  <link rel="stylesheet" href="_static/custom.css" type="text/css" />
+  
+
+  
+  
+
+  </head><body>
+  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          
+
+          <div class="body" role="main">
+            
+  <section id="second-brain">
+<h1>second-brain<a class="headerlink" href="#second-brain" title="Link to this heading">¶</a></h1>
+<p>A self-contained knowledge graph for research papers. Point it at a folder of PDFs
+and it extracts, summarizes and links everything on its own: every paper is broken
+down into facets (ideas, methods, metrics, related work), connected to the other
+papers by vector similarity <em>with the quotes and page numbers to prove it</em>, and
+exposed to any MCP-capable LLM for literature review, idea exploration and writing.</p>
+<div class="toctree-wrapper compound">
+<p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="tutorial.html">Tutorial: from a pile of papers to a literature review</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#prerequisites">Prerequisites</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-1-start-the-stack">Step 1 — start the stack</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-2-get-the-papers-in-bulk">Step 2 — get the papers in (bulk)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-3-understand-the-domain">Step 3 — understand the domain</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-4-find-the-connections-the-lit-review-engine">Step 4 — find the connections (the lit-review engine)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-5-write-with-an-llm-over-mcp">Step 5 — write with an LLM over MCP</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-6-iterate">Step 6 — iterate</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tutorial.html#step-7-projects-and-multiple-graphs">Step 7 — projects and multiple graphs</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Architecture</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#big-picture">Big picture</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#repository-layout">Repository layout</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#module-map-backend-app">Module map (<code class="docutils literal notranslate"><span class="pre">backend/app/</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#ingestion-pipeline">Ingestion pipeline</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#request-lifecycle">Request lifecycle</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#storage-layout">Storage layout</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#self-evolution">Self-evolution</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="self-evolution.html">Self-evolution: how the brain grows and adapts</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="self-evolution.html#the-usage-loop">The usage loop</a></li>
+<li class="toctree-l2"><a class="reference internal" href="self-evolution.html#where-you-see-it">Where you see it</a></li>
+<li class="toctree-l2"><a class="reference internal" href="self-evolution.html#new-information-adapts-the-graph-too">New information adapts the graph too</a></li>
+<li class="toctree-l2"><a class="reference internal" href="self-evolution.html#reproducing-the-loop-locally">Reproducing the loop locally</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="performance.html">Efficiency notes</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="performance.html#storage-engine">Storage engine</a></li>
+<li class="toctree-l2"><a class="reference internal" href="performance.html#ingestion-and-api">Ingestion and API</a></li>
+<li class="toctree-l2"><a class="reference internal" href="performance.html#frontend">Frontend</a></li>
+<li class="toctree-l2"><a class="reference internal" href="performance.html#container">Container</a></li>
+<li class="toctree-l2"><a class="reference internal" href="performance.html#reproducing">Reproducing</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="api.html">API reference</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="api.html#module-app.routes">REST endpoints (<code class="docutils literal notranslate"><span class="pre">app.routes</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="api.html#module-app.domain">Knowledge and retrieval</a></li>
+<li class="toctree-l2"><a class="reference internal" href="api.html#module-app.mcp_server">MCP server (<code class="docutils literal notranslate"><span class="pre">app.mcp_server</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="api.html#module-app.pipeline">Ingestion pipeline</a></li>
+<li class="toctree-l2"><a class="reference internal" href="api.html#module-app.config">Infrastructure</a></li>
+</ul>
+</li>
+</ul>
+</div>
+<section id="what-it-does">
+<h2>What it does<a class="headerlink" href="#what-it-does" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><strong>Ingests in bulk</strong> — upload or mount a folder of papers; each file is hashed and
+only new or changed files are processed. Originals are never touched.</p></li>
+<li><p><strong>Breaks papers down</strong> — an automatic drill produces parts labelled <code class="docutils literal notranslate"><span class="pre">idea</span></code>,
+<code class="docutils literal notranslate"><span class="pre">method</span></code>, <code class="docutils literal notranslate"><span class="pre">metric</span></code>, <code class="docutils literal notranslate"><span class="pre">result</span></code>, <code class="docutils literal notranslate"><span class="pre">related-work</span></code>, <code class="docutils literal notranslate"><span class="pre">claim</span></code>, <code class="docutils literal notranslate"><span class="pre">question</span></code>.</p></li>
+<li><p><strong>Finds cross-document connections</strong> — chunk-level vector search with both quotes
+and page numbers as evidence, plus wikilinks and tag links.</p></li>
+<li><p><strong>Evolves</strong> — links are rebuilt after every ingest and on a periodic job.</p></li>
+<li><p><strong>Speaks MCP</strong> — one stdio server per knowledge graph; tools and resources for
+search, notes, and a deterministic <code class="docutils literal notranslate"><span class="pre">domain_overview</span></code> map of the corpus.</p></li>
+<li><p><strong>Multiple projects</strong> — each project (and each registered brain) is an
+independent graph; an LLM can be pointed at each by name.</p></li>
+</ul>
+</section>
+<section id="indices">
+<h2>Indices<a class="headerlink" href="#indices" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><a class="reference internal" href="genindex.html"><span class="std std-ref">Index</span></a></p></li>
+<li><p><a class="reference internal" href="py-modindex.html"><span class="std std-ref">Module Index</span></a></p></li>
+</ul>
+</section>
+</section>
+
+
+          </div>
+          
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+<h1 class="logo"><a href="#">second-brain</a></h1>
+
+
+
+<p class="blurb">self-evolving knowledge graph for research papers</p>
+
+
+
+
+<p>
+<iframe src="https://ghbtns.com/github-btn.html?user=second-brain&repo=second-brain&type=watch&count=true&size=large&v=2"
+  allowtransparency="true" frameborder="0" scrolling="0" width="200px" height="35px"></iframe>
+</p>
+
+
+
+
+
+
+<search id="searchbox" style="display: none" role="search">
+    <div class="searchformwrapper">
+    <form class="search" action="search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script><h3>Navigation</h3>
+<p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="tutorial.html">Tutorial: from a pile of papers to a literature review</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="self-evolution.html">Self-evolution: how the brain grows and adapts</a></li>
+<li class="toctree-l1"><a class="reference internal" href="performance.html">Efficiency notes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api.html">API reference</a></li>
+</ul>
+
+<div class="relations">
+<h3>Related Topics</h3>
+<ul>
+  <li><a href="#">Documentation overview</a><ul>
+      <li>Next: <a href="tutorial.html" title="next chapter">Tutorial: from a pile of papers to a literature review</a></li>
+  </ul></li>
+</ul>
+</div>
+
+
+
+
+
+
+
+
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="footer">
+      &#169;2026.
+      
+      |
+      Powered by <a href="https://www.sphinx-doc.org/">Sphinx 9.1.1</a>
+      &amp; <a href="https://alabaster.readthedocs.io">Alabaster 1.0.0</a>
+      
+      |
+      <a href="_sources/index.rst.txt"
+          rel="nofollow">Page source</a>
+    </div>
+
+    
+
+    
+  </body>
+</html>

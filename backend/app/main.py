@@ -8,23 +8,69 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Scope
 
-from . import config, db
+from . import config, db, identity
 from . import jobs as jobmod
 from .audit import audit
+from .ingest import scanner
 from .pipeline import dispatch
 from .routes import api
 
 log = logging.getLogger("brain")
 logging.basicConfig(level=logging.INFO)
 
+
+class SPAStaticFiles(StaticFiles):
+    """html=True has no client-route fallback: a hard refresh of /graph must serve index.html.
+    /api/* misses keep their real JSON 404 (the router runs before this mount, but the mount
+    still sees any /api path no route claimed)."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        """Serve index.html for unknown non-API paths so client-side routes survive a hard
+        refresh; /api misses keep their real JSON 404."""
+        try:
+            return await super().get_response(path, scope)
+        except HTTPException as e:
+            if e.status_code == 404 and not path.startswith("api/"):
+                return await super().get_response("index.html", scope)
+            raise
+
+
 FRONTEND_DIR = Path(os.environ.get("BRAIN_FRONTEND_DIR", "/frontend/dist"))
 
 app = FastAPI(title="second-brain")
 app.add_middleware(GZipMiddleware, minimum_size=1000)  # graph/notes payloads are JSON, gzip ~5x
+
+
+@app.middleware("http")
+async def user_ctx(request: Request, call_next):
+    """Scope the request to a project. The header is identity tagging, NOT auth (see SECURITY.md).
+    `?brain_project=` is accepted as a fallback for browser downloads (window.open).
+    (The DB column is still user_slug; the product concept is a project.)"""
+    if not request.url.path.startswith("/api"):
+        return await call_next(request)
+    slug = (
+        request.headers.get("x-brain-project")
+        or request.headers.get("x-brain-user")
+        or request.query_params.get("brain_project")
+        or request.query_params.get("brain_user")
+        or "default"
+    )
+    if slug != "default" and not identity.user_exists(slug):
+        return JSONResponse({"detail": f"unknown project: {slug}"}, status_code=400)
+    token = identity.current_user.set(slug)
+    try:
+        return await call_next(request)
+    finally:
+        identity.current_user.reset(token)
+
+
 app.include_router(api)
 
 
@@ -42,39 +88,96 @@ def _warmup() -> None:
         log.warning("model warmup skipped: %s", e)
 
 
+_last_scan: dict[str, float] = {}
+_last_sig: dict[str, tuple] = {}
+_last_heal: dict[str, float] = {}
+_last_evolve: dict[str, float] = {}
+EVOLVE_INTERVAL_SEC = 600  # self-evolution pass: recompute connections when idle
+HEAL_INTERVAL_SEC = 600  # how often the watcher chases errored/un-indexed files on an unchanged tree
+
+
 def _watcher() -> None:
-    """Interval rescan. Ugly but honest: cheap, robust, no inotify edge cases."""
+    """Interval rescan per user (per-user interval honored via _last_scan), plus a
+    periodic evolve pass so the graph refines itself with no user action.
+    Ugly but honest: cheap, robust, no inotify edge cases."""
     while True:
-        interval = config.get()["scan_interval_sec"]
-        time.sleep(max(10, interval))
-        running = db.one("SELECT id FROM jobs WHERE kind IN ('scan','reindex') AND status='running'")
-        if not running:
-            jobmod.submit("scan", {})
-        else:
-            log.info("watcher: scan already running, skipping")
+        time.sleep(60)
+        now = time.time()
+        for u in identity.list_users():
+            slug = u["slug"]
+            if not identity.folders_for(slug):
+                continue
+            if db.gone(
+                "SELECT id FROM jobs WHERE kind IN ('scan','reindex') AND status='running' AND user_slug=?",
+                (slug,),
+            ):
+                continue
+            token = identity.current_user.set(slug)
+            try:
+                interval = max(10, config.get()["scan_interval_sec"])
+                if now - _last_scan.get(slug, 0) >= interval:
+                    sig = tuple(
+                        scanner.tree_signature(Path(f["root"]))
+                        for f in identity.folders_for(slug)
+                        if Path(f["root"]).is_dir()
+                    )
+                    # idle: nothing changed on disk and nothing is left to retry -> no job,
+                    # no job row, no audit row. Un-indexed (errored) files are chased on a
+                    # slower beat: a permanently broken file must not re-extract every tick.
+                    if sig != _last_sig.get(slug):
+                        jobmod.submit("scan", {})
+                    elif scanner.has_unindexed() and now - _last_heal.get(slug, 0) >= HEAL_INTERVAL_SEC:
+                        jobmod.submit("scan", {})
+                        _last_heal[slug] = now
+                    _last_sig[slug] = sig
+                    _last_scan[slug] = now
+                if now - _last_evolve.get(slug, 0) >= EVOLVE_INTERVAL_SEC:
+                    if not db.gone(
+                        "SELECT id FROM jobs WHERE kind='evolve' AND status IN ('queued','running')"
+                        " AND user_slug=?",
+                        (slug,),
+                    ):
+                        jobmod.submit("evolve", {})
+                        _last_evolve[slug] = now
+            finally:
+                identity.current_user.reset(token)
 
 
 @app.on_event("startup")
 def startup() -> None:
-    config.load()
+    """Init every user's DB, fail jobs orphaned by the restart (their threads died with it),
+    warn about folders mounted writable (the read-only contract), then start the model warmup
+    and the background watcher threads."""
+    identity.ensure()
     db.init()
-    (config.DATA_DIR / "vault").mkdir(parents=True, exist_ok=True)
     # worker threads can't outlive the process: interrupted jobs are dead, not "running"
-    killed = db.run(
+    killed = db.grun(
         "UPDATE jobs SET status='error', error='interrupted by app restart',"
         " finished_at=datetime('now') WHERE status IN ('queued','running')"
     )
     if killed:
         audit("system", "jobs_interrupted", "", {"count": killed})
-    # Read-only contract check (compose mounts :ro; in dev we warn only)
-    sentinel = config.SOURCE_DIR / ".brain_write_test"
-    try:
-        sentinel.touch()
-        sentinel.unlink()
-        log.warning("source dir is WRITABLE — the brain never writes to it, but mount it read-only")
-        audit("system", "ro_contract_warning", str(config.SOURCE_DIR))
-    except OSError:
-        pass
+    # Read-only contract check per folder (compose mounts :ro; in dev we warn only)
+    for u in identity.list_users():
+        token = identity.current_user.set(u["slug"])
+        try:
+            for f in identity.folders_for(u["slug"]):
+                root = Path(f["root"]).resolve()
+                if root.is_relative_to(identity.user_dir(u["slug"]).resolve()):
+                    continue  # uploads/ is writable by design; only mounts get probed
+                sentinel = root / ".brain_write_test"
+                try:
+                    sentinel.touch()
+                    sentinel.unlink()
+                    log.warning(
+                        "folder %s is WRITABLE — the brain never writes to it; mount it read-only",
+                        f["root"],
+                    )
+                    audit("system", "ro_contract_warning", f["root"])
+                except OSError:
+                    pass
+        finally:
+            identity.current_user.reset(token)
     jobmod.register(dispatch)
     threading.Thread(target=_warmup, daemon=True).start()
     threading.Thread(target=_watcher, daemon=True).start()
@@ -82,4 +185,4 @@ def startup() -> None:
 
 
 if FRONTEND_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+    app.mount("/", SPAStaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

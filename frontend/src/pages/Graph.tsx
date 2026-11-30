@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import ForceGraph2D from 'react-force-graph-2d';
-import { api, GraphData, Tag } from '../api';
+import { api, GraphData, Settings, Tag } from '../api';
 
 const PALETTE = ['#7aa2f7', '#9ece6a', '#e0af68', '#f7768e', '#bb9af7', '#2ac3de', '#ff9e64', '#73daca'];
 
@@ -18,14 +18,14 @@ const UNTAGGED = 'untagged';
 const clusterKey = (n: GNode) => n.tags[0] ?? UNTAGGED;
 
 // Raw payload (lib mutates passed copies with x/y and object link endpoints).
-interface GNode { id: string; title: string; tags: string[]; degree: number; level: 0 | 1; parent: string | null; x?: number; y?: number }
+interface GNode { id: string; title: string; tags: string[]; degree: number; level: 0 | 1; parent: string | null; date?: string; x?: number; y?: number }
 interface GLink { source: string | GNode; target: string | GNode; kind: string; weight: number }
 // View-model handed to the force graph.
-interface VNode { id: string; title: string; tags: string[]; degree: number; cr?: number; cluster?: string; members?: number; dim?: boolean; x?: number; y?: number }
+interface VNode { id: string; title: string; tags: string[]; degree: number; date?: string; level?: 0 | 1; cr?: number; cluster?: string; members?: number; dim?: boolean; x?: number; y?: number; fx?: number; fy?: number }
 interface VLink { source: string | VNode; target: string | VNode; kind: string; weight: number; n?: number; dim?: boolean }
 
 // Callback param shapes: all-optional so they stay assignable whatever the lib's NodeObject is.
-type GN = { id?: string | number; title?: string; tags?: string[]; degree?: number; cr?: number; cluster?: string; members?: number; dim?: boolean; x?: number; y?: number };
+type GN = { id?: string | number; title?: string; tags?: string[]; degree?: number; date?: string; cr?: number; cluster?: string; members?: number; dim?: boolean; x?: number; y?: number };
 type GL = { kind?: string; weight?: number; n?: number; dim?: boolean };
 
 const idStr = (v: unknown): string =>
@@ -66,19 +66,82 @@ function paintPointer(node: GN, color: string, ctx: CanvasRenderingContext2D) {
 
 const STOPS = ['Overview', 'Notes', 'Detailed'] as const;
 
+// Physics controls (persisted per browser). Slider semantics:
+//   repulsion  -> many-body charge strength (d3 default 30)
+//   attraction -> link strength multiplier (1 = d3's default 1/degree)
+//   gravity    -> pull toward the origin (forceCenter has no strength setting, so it is emulated)
+//   decay      -> velocity decay (d3 default 0.4)
+const PHYS_DEFAULTS = { repulsion: 30, attraction: 1, linkDistance: 30, gravity: 0.3, decay: 0.4 };
+type Physics = typeof PHYS_DEFAULTS;
+const PHYS_KEY = 'brain.graphPhysics';
+
+function gravityForce(strength: number) {
+  let nodes: { x?: number; y?: number; vx: number; vy: number }[] = [];
+  const f = (alpha: number) => {
+    for (const n of nodes) {
+      n.vx -= (n.x ?? 0) * strength * alpha;
+      n.vy -= (n.y ?? 0) * strength * alpha;
+    }
+  };
+  (f as unknown as { initialize: (ns: unknown) => void }).initialize = (ns) => {
+    nodes = ns as typeof nodes;
+  };
+  return f;
+}
+
+// Timeline layout: x by date (left = older), level-0 band above its level-1 parts;
+// nodes sharing a date stack vertically. fx/fy pin them against the force simulation.
+function timelinePositions(nodes: VNode[]) {
+  const day = (d?: string) => (d ? Date.parse(d) : NaN);
+  const dated = nodes.filter((n) => !isNaN(day(n.date)));
+  const ts = dated.map((n) => day(n.date));
+  const t0 = ts.length ? Math.min(...ts) : 0;
+  const t1 = ts.length ? Math.max(...ts) : 0;
+  const span = Math.max(t1 - t0, 1);
+  const slots = new Map<number, number>();
+  for (const n of dated) {
+    const x = -350 + ((day(n.date) - t0) / span) * 700;
+    const k = Math.round(x / 14);
+    const i = slots.get(k) ?? 0;
+    slots.set(k, i + 1);
+    const y = (n.level === 0 ? -60 : 60) + (i - 1.5) * 18;
+    n.x = n.fx = x;
+    n.y = n.fy = y;
+  }
+  let und = 0;
+  for (const n of nodes) {
+    if (!isNaN(day(n.date))) continue;
+    n.x = n.fx = 430;
+    n.y = n.fy = -70 + (und % 9) * 18;
+    und++;
+  }
+}
+
 export default function Graph() {
   const nav = useNavigate();
   const [tags, setTags] = useState<Tag[]>([]);
   const [sel, setSel] = useState<string[]>([]); // highlighted tags
-  const [detail, setDetail] = useState<0 | 1 | 2>(1);
+  const [detail, setDetail] = useState<0 | 1 | 2>(2); // default shows each doc broken into its parts
   const [cluster, setCluster] = useState<string | null>(null);
-  const [kinds, setKinds] = useState({ wikilink: true, semantic: true });
+  const [kinds, setKinds] = useState({ wikilink: true, semantic: true, xdoc: true, usage: true });
+  const [layout, setLayout] = useState<'force' | 'timeline'>('force');
+  const [phys, setPhys] = useState<Physics>(() => {
+    try {
+      return { ...PHYS_DEFAULTS, ...JSON.parse(localStorage.getItem(PHYS_KEY) || '{}') };
+    } catch {
+      return PHYS_DEFAULTS;
+    }
+  });
+  const [physOpen, setPhysOpen] = useState(false);
+  const fg = useRef<any>(null); // force-graph instance (d3Force / d3VelocityDecay / reheat API)
   const [data, setData] = useState<{ nodes: GNode[]; links: GLink[] }>({ nodes: [], links: [] });
   const [err, setErr] = useState('');
   const wrap = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 800, h: 600 });
 
   useEffect(() => { api.get<Tag[]>('/tags').then(setTags).catch(() => {}); }, []);
+  useEffect(() => { api.get<Settings>('/settings').then((s) => setLayout(s.graph_layout)).catch(() => {}); }, []);
+
   useEffect(() => {
     api.get<GraphData>('/graph')
       .then((g) => setData({ nodes: g.nodes.map((n) => ({ ...n })), links: g.links.map((l) => ({ ...l })) }))
@@ -93,7 +156,8 @@ export default function Graph() {
   }, []);
 
   const view = useMemo<{ nodes: VNode[]; links: VLink[] }>(() => {
-    const kindOk = (l: GLink) => kinds[l.kind as 'wikilink' | 'semantic'] ?? false;
+    const kindOk = (l: GLink) =>
+      kinds[l.kind as 'wikilink' | 'semantic' | 'xdoc' | 'usage'] ?? false;
     // Group level-0 nodes by first tag (used by Overview and by cluster filter).
     const groups = new Map<string, GNode[]>();
     for (const n of data.nodes) {
@@ -137,7 +201,7 @@ export default function Graph() {
         : null;
       nodes = data.nodes
         .filter((n) => n.level === 0 && (!allow || allow.has(n.id)))
-        .map((n) => ({ id: n.id, title: n.title, tags: n.tags, degree: n.degree }));
+        .map((n) => ({ id: n.id, title: n.title, tags: n.tags, degree: n.degree, date: n.date, level: n.level }));
       const seen = new Set(nodes.map((n) => n.id));
       for (const l of data.links) {
         if (!kindOk(l)) continue;
@@ -148,7 +212,7 @@ export default function Graph() {
     } else {
       // Detailed: all nodes + structural parent→child links.
       const seen = new Set(data.nodes.map((n) => n.id));
-      nodes = data.nodes.map((n) => ({ id: n.id, title: n.title, tags: n.tags, degree: n.degree }));
+      nodes = data.nodes.map((n) => ({ id: n.id, title: n.title, tags: n.tags, degree: n.degree, date: n.date, level: n.level }));
       for (const l of data.links) {
         if (!kindOk(l)) continue;
         const a = idStr(l.source);
@@ -162,6 +226,9 @@ export default function Graph() {
       }
     }
 
+    // Timeline layout pins nodes to their dates (Overview keeps physics: clusters have no date)
+    if (layout === 'timeline' && detail !== 0) timelinePositions(nodes);
+
     // Tag highlighting: dim nodes not carrying any selected tag; links follow source.
     if (sel.length > 0) {
       const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -169,7 +236,30 @@ export default function Graph() {
       for (const l of links) l.dim = byId.get(idStr(l.source))?.dim ?? false;
     }
     return { nodes, links };
-  }, [data, detail, cluster, sel, kinds]);
+  }, [data, detail, cluster, sel, kinds, layout]);
+
+  // Physics controls -> live d3 forces, persisted and re-applied whenever data or sliders change.
+  // (Below the view useMemo: the deps array must not touch `view` before it exists.)
+  useEffect(() => {
+    localStorage.setItem(PHYS_KEY, JSON.stringify(phys));
+    const g = fg.current;
+    if (!g) return;
+    const deg = new Map<string, number>();
+    for (const l of view.links) {
+      const a = idStr(l.source);
+      const b = idStr(l.target);
+      deg.set(a, (deg.get(a) ?? 0) + 1);
+      deg.set(b, (deg.get(b) ?? 0) + 1);
+    }
+    g.d3Force('charge')?.strength(-phys.repulsion);
+    g.d3Force('link')
+      ?.distance(phys.linkDistance)
+      .strength((l: { source: unknown; target: unknown }) =>
+        phys.attraction / Math.min(deg.get(idStr(l.source)) ?? 1, deg.get(idStr(l.target)) ?? 1));
+    g.d3Force('center', gravityForce(phys.gravity));
+    g.d3VelocityDecay(phys.decay);
+    g.d3ReheatSimulation();
+  }, [view, phys]);
 
   const members = useMemo(
     () => (cluster ? data.nodes.filter((n) => n.level === 0 && clusterKey(n) === cluster) : []),
@@ -189,17 +279,47 @@ export default function Graph() {
             ))}
           </div>
         </div>
-        {(['wikilink', 'semantic'] as const).map((k) => (
+        {layout === 'timeline' && (
+          <span style={{ opacity: 0.65, fontSize: '0.8em' }}>
+            timeline: older ← → newer · undated at right{detail === 0 ? ' (overview keeps physics)' : ''}
+          </span>
+        )}
+        {(['wikilink', 'semantic', 'usage'] as const).map((k) => (
           <label key={k} className="check">
             <input type="checkbox" checked={kinds[k]} onChange={(e) => setKinds({ ...kinds, [k]: e.target.checked })} />
             {k}
           </label>
         ))}
+        <button className="btn" onClick={() => setPhysOpen((o) => !o)} title="graph physics">
+          {physOpen ? '× physics' : '⚙ physics'}
+        </button>
         {cluster && detail === 1 && (
           <button className="btn" onClick={() => setCluster(null)}>← all · {cluster} ({members.length})</button>
         )}
         {err && <span className="err">{err}</span>}
       </div>
+      {physOpen && (
+        <div className="panel">
+          <h3>physics</h3>
+          {([
+            ['repulsion', 'repulsion (charge)', 0, 200, 5],
+            ['attraction', 'attraction (link strength)', 0, 2, 0.05],
+            ['linkDistance', 'link distance', 5, 200, 5],
+            ['gravity', 'gravity (centering)', 0, 1, 0.05],
+            ['decay', 'motion decay', 0.05, 0.9, 0.05],
+          ] as const).map(([key, label, min, max, step]) => (
+            <label key={key}>
+              {label} <b>{phys[key]}</b>
+              <input type="range" min={min} max={max} step={step} value={phys[key]}
+                onChange={(e) => setPhys((p) => ({ ...p, [key]: Number(e.target.value) }) as Physics)} />
+            </label>
+          ))}
+          {layout === 'timeline' && (
+            <p style={{ opacity: 0.65 }}>timeline pins nodes — switch the layout to force to feel these</p>
+          )}
+          <button className="btn link" onClick={() => setPhys(PHYS_DEFAULTS)}>reset</button>
+        </div>
+      )}
       <div className="chips">
         {tags.map((t) => {
           const on = sel.includes(t.name);
@@ -221,6 +341,7 @@ export default function Graph() {
       )}
       <div className="graph-wrap" ref={wrap}>
         <ForceGraph2D
+          ref={fg}
           width={size.w}
           height={size.h}
           graphData={view}
@@ -230,7 +351,7 @@ export default function Graph() {
           nodeLabel={(node: GN) =>
             node.cluster
               ? `${node.members} notes — click to zoom in`
-              : `${node.title ?? ''} — ${(node.tags ?? []).join(', ') || 'untagged'}`}
+              : `${node.title ?? ''}${node.date ? ` · ${node.date}` : ''} — ${(node.tags ?? []).join(', ') || 'untagged'}`}
           linkColor={(link: GL) =>
             link.dim
               ? 'rgba(120,130,150,0.05)'
@@ -240,8 +361,10 @@ export default function Graph() {
                   ? 'rgba(140,150,165,0.5)'
                   : link.kind === 'wikilink'
                     ? 'rgba(122,162,247,0.5)'
-                    : 'rgba(154,206,106,0.35)'}
-          linkLineDash={(link: GL) => (link.kind === 'semantic' ? [4, 3] : link.kind === 'parent' ? [2, 3] : null)}
+                    : link.kind === 'xdoc'
+                      ? 'rgba(230,170,90,0.45)'
+                      : 'rgba(154,206,106,0.35)'}
+          linkLineDash={(link: GL) => (link.kind === 'xdoc' ? [1, 3] : link.kind === 'semantic' ? [4, 3] : link.kind === 'parent' ? [2, 3] : null)}
           linkWidth={(link: GL) =>
             link.kind === 'cluster' ? 1 + Math.min(link.weight ?? 0, 8) : link.kind === 'parent' ? 0.6 : 0.5 + (link.weight ?? 0)}
           linkLabel={(link: GL) => (link.kind === 'cluster' ? `${link.n ?? 1} links · Σ ${(link.weight ?? 0).toFixed(2)}` : '')}

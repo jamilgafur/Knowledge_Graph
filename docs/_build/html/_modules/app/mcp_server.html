@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="../../">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>app.mcp_server &#8212; second-brain  documentation</title>
+    <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=5ecbeea2" />
+    <link rel="stylesheet" type="text/css" href="../../_static/basic.css?v=b08954a9" />
+    <link rel="stylesheet" type="text/css" href="../../_static/alabaster.css?v=27fed22d" />
+    <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+   
+  <link rel="stylesheet" href="../../_static/custom.css" type="text/css" />
+  
+
+  
+  
+
+  </head><body>
+  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          
+
+          <div class="body" role="main">
+            
+  <h1>Source code for app.mcp_server</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Minimal MCP stdio server (JSON-RPC 2.0 over stdin/stdout). No SDK dependency.</span>
+<span class="sd">Exposes second-brain read tools + resources to any MCP client (Claude Desktop, OpenCode, ...).</span>
+
+<span class="sd">Run against one knowledge graph:</span>
+<span class="sd">    python -m app.mcp_server                  # the env-configured brain</span>
+<span class="sd">    python -m app.mcp_server --brain harness  # any brain named in the registry (brains.toml)</span>
+
+<span class="sd">One process serves one graph; list available graphs with the `list_brains` tool or the</span>
+<span class="sd">`brain://manifest` resource. Use scripts/mcp_config.py to emit client config for all of them.</span>
+<span class="sd">"""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">.</span><span class="w"> </span><span class="kn">import</span> <span class="n">adapt</span><span class="p">,</span> <span class="n">brains</span><span class="p">,</span> <span class="n">db</span><span class="p">,</span> <span class="n">domain</span><span class="p">,</span> <span class="n">identity</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.audit</span><span class="w"> </span><span class="kn">import</span> <span class="n">audit</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.ingest.extractors</span><span class="w"> </span><span class="kn">import</span> <span class="n">doc_date</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.ingest.linker</span><span class="w"> </span><span class="kn">import</span> <span class="n">backlinks</span><span class="p">,</span> <span class="n">connections</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.retrieval</span><span class="w"> </span><span class="kn">import</span> <span class="n">search</span>
+
+<span class="n">SERVER_INFO</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"name"</span><span class="p">:</span> <span class="s2">"second-brain"</span><span class="p">,</span> <span class="s2">"version"</span><span class="p">:</span> <span class="s2">"0.1.0"</span><span class="p">}</span>
+
+<span class="n">TOOLS</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"list_brains"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"List every knowledge graph this deployment knows about, with stats "</span>
+        <span class="s2">"and the command to connect an MCP client to each. Start here to find the right graph."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{}},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"domain_overview"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"The map of this corpus: documents with dates and their breakdown "</span>
+        <span class="s2">"parts (ideas, methods, metrics, related work), key ideas, strongest cross-document "</span>
+        <span class="s2">"connections with quotes and pages, and tags. Call this first to understand a domain."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span>
+            <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span>
+            <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"limit"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"integer"</span><span class="p">,</span> <span class="s2">"default"</span><span class="p">:</span> <span class="mi">50</span><span class="p">,</span> <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"max documents"</span><span class="p">}},</span>
+        <span class="p">},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"list_notes"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Browse the note index: every document and drilled part with kind "</span>
+        <span class="s2">"(idea/method/metric/related-work/...) and date. Filter by tag, level or kind."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span>
+            <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span>
+            <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span>
+                <span class="s2">"tag"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">},</span>
+                <span class="s2">"level"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"integer"</span><span class="p">,</span> <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"0 = document note, 1 = drilled part"</span><span class="p">},</span>
+                <span class="s2">"kind"</span><span class="p">:</span> <span class="p">{</span>
+                    <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">,</span>
+                    <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"idea|claim|method|metric|result|related-work|question"</span><span class="p">,</span>
+                <span class="p">},</span>
+                <span class="s2">"sort"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">,</span> <span class="s2">"enum"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"date"</span><span class="p">,</span> <span class="s2">"title"</span><span class="p">],</span> <span class="s2">"default"</span><span class="p">:</span> <span class="s2">"title"</span><span class="p">},</span>
+                <span class="s2">"limit"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"integer"</span><span class="p">,</span> <span class="s2">"default"</span><span class="p">:</span> <span class="mi">50</span><span class="p">},</span>
+            <span class="p">},</span>
+        <span class="p">},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"search"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Hybrid full-text + semantic search over all knowledge chunks. "</span>
+        <span class="s2">"Returns snippets with note slug, file path, page."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span>
+            <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span>
+            <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span>
+                <span class="s2">"query"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">},</span>
+                <span class="s2">"tags"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"array"</span><span class="p">,</span> <span class="s2">"items"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">}},</span>
+                <span class="s2">"limit"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"integer"</span><span class="p">,</span> <span class="s2">"default"</span><span class="p">:</span> <span class="mi">10</span><span class="p">},</span>
+            <span class="p">},</span>
+            <span class="s2">"required"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"query"</span><span class="p">],</span>
+        <span class="p">},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"read_note"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Read a full knowledge note by slug (title, summary, body markdown, tags)."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"slug"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">}},</span> <span class="s2">"required"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"slug"</span><span class="p">]},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"get_by_path"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Get the note for a source file path (relative path inside the source folder)."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"path"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">}},</span> <span class="s2">"required"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"path"</span><span class="p">]},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"list_tags"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"List all tags with description and note counts."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{}},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"backlinks"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"List notes linked to this note (inbound + outbound edges)."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"slug"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">}},</span> <span class="s2">"required"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"slug"</span><span class="p">]},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"find_connections"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Find the sources this note connects to and why: vector-discovered "</span>
+        <span class="s2">"cross-document links, wikilinks and semantic neighbors, each with source file, page "</span>
+        <span class="s2">"and (where the vector index found them) the connecting quotes. Use this to gather "</span>
+        <span class="s2">"references for a claim."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"slug"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">}},</span> <span class="s2">"required"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"slug"</span><span class="p">]},</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"note_context"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Provenance for a note: source path, content hash, page count, "</span>
+        <span class="s2">"tags with rationale + confidence."</span><span class="p">,</span>
+        <span class="s2">"inputSchema"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"properties"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"slug"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">}},</span> <span class="s2">"required"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"slug"</span><span class="p">]},</span>
+    <span class="p">},</span>
+<span class="p">]</span>
+
+<span class="n">RESOURCES</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="p">{</span>
+        <span class="s2">"uri"</span><span class="p">:</span> <span class="s2">"brain://manifest"</span><span class="p">,</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"brain manifest"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Which graph this is, its tools and its stats. Read first."</span><span class="p">,</span>
+        <span class="s2">"mimeType"</span><span class="p">:</span> <span class="s2">"application/json"</span><span class="p">,</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"uri"</span><span class="p">:</span> <span class="s2">"brain://notes"</span><span class="p">,</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"note index"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"Compact index of every document and drilled part with kind and date."</span><span class="p">,</span>
+        <span class="s2">"mimeType"</span><span class="p">:</span> <span class="s2">"application/json"</span><span class="p">,</span>
+    <span class="p">},</span>
+    <span class="p">{</span>
+        <span class="s2">"uri"</span><span class="p">:</span> <span class="s2">"brain://domain"</span><span class="p">,</span>
+        <span class="s2">"name"</span><span class="p">:</span> <span class="s2">"domain overview"</span><span class="p">,</span>
+        <span class="s2">"description"</span><span class="p">:</span> <span class="s2">"The corpus map: documents, facets, key ideas, connections, tags."</span><span class="p">,</span>
+        <span class="s2">"mimeType"</span><span class="p">:</span> <span class="s2">"application/json"</span><span class="p">,</span>
+    <span class="p">},</span>
+<span class="p">]</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_note_index</span><span class="p">(</span><span class="n">limit</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">200</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]:</span>
+    <span class="n">parents</span> <span class="o">=</span> <span class="p">{</span><span class="n">r</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"title"</span><span class="p">]</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">db</span><span class="o">.</span><span class="n">q</span><span class="p">(</span><span class="s2">"SELECT id, title FROM notes WHERE level=0"</span><span class="p">)}</span>
+    <span class="n">rows</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">q</span><span class="p">(</span>
+        <span class="s2">"SELECT n.slug, n.title, n.kind, n.level, n.parent_id, f.meta_json, f.mtime, n.created_at"</span>
+        <span class="s2">" FROM notes n LEFT JOIN files f ON f.id=n.file_id"</span>
+        <span class="s2">" WHERE n.stale=0 ORDER BY n.level, n.title LIMIT ?"</span><span class="p">,</span>
+        <span class="p">(</span><span class="n">limit</span><span class="p">,),</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="p">[</span>
+        <span class="p">{</span>
+            <span class="s2">"slug"</span><span class="p">:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">],</span>
+            <span class="s2">"title"</span><span class="p">:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"title"</span><span class="p">],</span>
+            <span class="s2">"level"</span><span class="p">:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"level"</span><span class="p">],</span>
+            <span class="s2">"kind"</span><span class="p">:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"kind"</span><span class="p">]</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">,</span>
+            <span class="s2">"parent"</span><span class="p">:</span> <span class="n">parents</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">r</span><span class="p">[</span><span class="s2">"parent_id"</span><span class="p">]),</span>
+            <span class="s2">"date"</span><span class="p">:</span> <span class="n">doc_date</span><span class="p">(</span><span class="n">r</span><span class="p">[</span><span class="s2">"meta_json"</span><span class="p">]</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">,</span> <span class="n">r</span><span class="p">[</span><span class="s2">"mtime"</span><span class="p">]</span> <span class="ow">or</span> <span class="mi">0</span><span class="p">,</span> <span class="n">r</span><span class="p">[</span><span class="s2">"created_at"</span><span class="p">]</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">),</span>
+        <span class="p">}</span>
+        <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">rows</span>
+    <span class="p">]</span>
+
+
+<div class="viewcode-block" id="call_tool">
+<a class="viewcode-back" href="../../api.html#app.mcp_server.call_tool">[docs]</a>
+<span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">call_tool</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">args</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Run one MCP tool and return its result as JSON text. Missing notes/paths come back as</span>
+<span class="sd">    plain text, not exceptions — only real failures propagate to handle() as JSON-RPC errors."""</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"list_brains"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">brains</span><span class="o">.</span><span class="n">list_brains</span><span class="p">())</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"domain_overview"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">domain</span><span class="o">.</span><span class="n">overview</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"limit"</span><span class="p">,</span> <span class="mi">50</span><span class="p">))))</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"list_notes"</span><span class="p">:</span>
+        <span class="n">rows</span> <span class="o">=</span> <span class="n">_note_index</span><span class="p">(</span><span class="nb">min</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"limit"</span><span class="p">,</span> <span class="mi">50</span><span class="p">)),</span> <span class="mi">200</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"tag"</span><span class="p">):</span>
+            <span class="n">tagged</span> <span class="o">=</span> <span class="p">{</span>
+                <span class="n">r</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">]</span>
+                <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">db</span><span class="o">.</span><span class="n">q</span><span class="p">(</span>
+                    <span class="s2">"SELECT n.slug FROM notes n JOIN note_tags nt ON nt.note_id=n.id"</span>
+                    <span class="s2">" JOIN tags t ON t.id=nt.tag_id WHERE t.name=? AND nt.pending=0"</span><span class="p">,</span>
+                    <span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"tag"</span><span class="p">],),</span>
+                <span class="p">)</span>
+            <span class="p">}</span>
+            <span class="n">rows</span> <span class="o">=</span> <span class="p">[</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">rows</span> <span class="k">if</span> <span class="n">r</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">]</span> <span class="ow">in</span> <span class="n">tagged</span><span class="p">]</span>
+        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"level"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">rows</span> <span class="o">=</span> <span class="p">[</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">rows</span> <span class="k">if</span> <span class="n">r</span><span class="p">[</span><span class="s2">"level"</span><span class="p">]</span> <span class="o">==</span> <span class="nb">int</span><span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"level"</span><span class="p">])]</span>
+        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"kind"</span><span class="p">):</span>
+            <span class="n">rows</span> <span class="o">=</span> <span class="p">[</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">rows</span> <span class="k">if</span> <span class="n">r</span><span class="p">[</span><span class="s2">"kind"</span><span class="p">]</span> <span class="o">==</span> <span class="n">args</span><span class="p">[</span><span class="s2">"kind"</span><span class="p">]]</span>
+        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"sort"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"date"</span><span class="p">:</span>
+            <span class="n">rows</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="p">(</span><span class="n">r</span><span class="p">[</span><span class="s2">"date"</span><span class="p">]</span> <span class="ow">or</span> <span class="s2">"9999"</span><span class="p">,</span> <span class="n">r</span><span class="p">[</span><span class="s2">"title"</span><span class="p">]))</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">rows</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"title"</span><span class="p">])</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">rows</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"search"</span><span class="p">:</span>
+        <span class="n">rows</span> <span class="o">=</span> <span class="k">await</span> <span class="n">search</span><span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"query"</span><span class="p">],</span> <span class="n">tags</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"tags"</span><span class="p">),</span> <span class="n">limit</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"limit"</span><span class="p">,</span> <span class="mi">10</span><span class="p">))</span>
+        <span class="n">adapt</span><span class="o">.</span><span class="n">record</span><span class="p">(</span>
+            <span class="s2">"search_hit"</span><span class="p">,</span>
+            <span class="p">[</span><span class="n">r</span><span class="p">[</span><span class="s2">"note_slug"</span><span class="p">]</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">rows</span> <span class="k">if</span> <span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"note_slug"</span><span class="p">)],</span>
+            <span class="n">session</span><span class="o">=</span><span class="n">adapt</span><span class="o">.</span><span class="n">norm_query</span><span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"query"</span><span class="p">]),</span>
+            <span class="n">query</span><span class="o">=</span><span class="n">args</span><span class="p">[</span><span class="s2">"query"</span><span class="p">],</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">rows</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"read_note"</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">one</span><span class="p">(</span>
+            <span class="s2">"SELECT slug, title, summary, body_md FROM notes WHERE slug=? AND stale=0"</span><span class="p">,</span> <span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">],)</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">n</span><span class="p">:</span>
+            <span class="n">adapt</span><span class="o">.</span><span class="n">record</span><span class="p">(</span><span class="s2">"view"</span><span class="p">,</span> <span class="p">[</span><span class="n">n</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">]])</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="nb">dict</span><span class="p">(</span><span class="n">n</span><span class="p">))</span> <span class="k">if</span> <span class="n">n</span> <span class="k">else</span> <span class="sa">f</span><span class="s2">"note not found: </span><span class="si">{</span><span class="n">args</span><span class="p">[</span><span class="s1">'slug'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"get_by_path"</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">one</span><span class="p">(</span>
+            <span class="s2">"SELECT n.slug, n.title, n.summary, f.path, f.sha256 FROM notes n"</span>
+            <span class="s2">" JOIN files f ON f.id=n.file_id WHERE f.path=?"</span><span class="p">,</span>
+            <span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"path"</span><span class="p">],),</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="nb">dict</span><span class="p">(</span><span class="n">n</span><span class="p">))</span> <span class="k">if</span> <span class="n">n</span> <span class="k">else</span> <span class="sa">f</span><span class="s2">"no note for path: </span><span class="si">{</span><span class="n">args</span><span class="p">[</span><span class="s1">'path'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"list_tags"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span>
+            <span class="p">[</span>
+                <span class="nb">dict</span><span class="p">(</span><span class="n">r</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">db</span><span class="o">.</span><span class="n">q</span><span class="p">(</span>
+                    <span class="s2">"SELECT t.name, t.description, COUNT(nt.note_id) AS notes FROM tags t"</span>
+                    <span class="s2">" LEFT JOIN note_tags nt ON nt.tag_id=t.id AND nt.pending=0 GROUP BY t.id"</span>
+                <span class="p">)</span>
+            <span class="p">]</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"backlinks"</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">one</span><span class="p">(</span><span class="s2">"SELECT id FROM notes WHERE slug=?"</span><span class="p">,</span> <span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">],))</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">n</span><span class="p">:</span>
+            <span class="k">return</span> <span class="sa">f</span><span class="s2">"note not found: </span><span class="si">{</span><span class="n">args</span><span class="p">[</span><span class="s1">'slug'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">backlinks</span><span class="p">(</span><span class="n">n</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]))</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"find_connections"</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">one</span><span class="p">(</span><span class="s2">"SELECT id, title FROM notes WHERE slug=?"</span><span class="p">,</span> <span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">],))</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">n</span><span class="p">:</span>
+            <span class="k">return</span> <span class="sa">f</span><span class="s2">"note not found: </span><span class="si">{</span><span class="n">args</span><span class="p">[</span><span class="s1">'slug'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">({</span><span class="s2">"note"</span><span class="p">:</span> <span class="nb">dict</span><span class="p">(</span><span class="n">n</span><span class="p">),</span> <span class="s2">"connections"</span><span class="p">:</span> <span class="n">connections</span><span class="p">(</span><span class="n">n</span><span class="p">[</span><span class="s2">"id"</span><span class="p">])})</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"note_context"</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">db</span><span class="o">.</span><span class="n">one</span><span class="p">(</span>
+            <span class="s2">"SELECT n.id, n.slug, n.title, f.path, f.sha256, f.meta_json FROM notes n"</span>
+            <span class="s2">" LEFT JOIN files f ON f.id=n.file_id WHERE n.slug=?"</span><span class="p">,</span>
+            <span class="p">(</span><span class="n">args</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">],),</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">n</span><span class="p">:</span>
+            <span class="k">return</span> <span class="sa">f</span><span class="s2">"note not found: </span><span class="si">{</span><span class="n">args</span><span class="p">[</span><span class="s1">'slug'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span>
+        <span class="n">tags</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="nb">dict</span><span class="p">(</span><span class="n">r</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">db</span><span class="o">.</span><span class="n">q</span><span class="p">(</span>
+                <span class="s2">"SELECT t.name, nt.confidence, nt.rationale, nt.actor FROM note_tags nt"</span>
+                <span class="s2">" JOIN tags t ON t.id=nt.tag_id WHERE nt.note_id=? AND nt.pending=0"</span><span class="p">,</span>
+                <span class="p">(</span><span class="n">n</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],),</span>
+            <span class="p">)</span>
+        <span class="p">]</span>
+        <span class="n">meta</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">n</span><span class="p">[</span><span class="s2">"meta_json"</span><span class="p">]</span> <span class="ow">or</span> <span class="s2">"</span><span class="si">{}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span>
+            <span class="p">{</span>
+                <span class="s2">"slug"</span><span class="p">:</span> <span class="n">n</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">],</span>
+                <span class="s2">"title"</span><span class="p">:</span> <span class="n">n</span><span class="p">[</span><span class="s2">"title"</span><span class="p">],</span>
+                <span class="s2">"source_path"</span><span class="p">:</span> <span class="n">n</span><span class="p">[</span><span class="s2">"path"</span><span class="p">],</span>
+                <span class="s2">"sha256"</span><span class="p">:</span> <span class="n">n</span><span class="p">[</span><span class="s2">"sha256"</span><span class="p">],</span>
+                <span class="s2">"page_count"</span><span class="p">:</span> <span class="n">meta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"page_count"</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span>
+                <span class="s2">"tags"</span><span class="p">:</span> <span class="n">tags</span><span class="p">,</span>
+            <span class="p">}</span>
+        <span class="p">)</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"unknown tool: </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span></div>
+
+
+
+<div class="viewcode-block" id="read_resource">
+<a class="viewcode-back" href="../../api.html#app.mcp_server.read_resource">[docs]</a>
+<span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">read_resource</span><span class="p">(</span><span class="n">uri</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Read a brain:// resource as JSON text; raises KeyError for unknown URIs (handle() maps</span>
+<span class="sd">    that to a JSON-RPC error)."""</span>
+    <span class="k">if</span> <span class="n">uri</span> <span class="o">==</span> <span class="s2">"brain://manifest"</span><span class="p">:</span>
+        <span class="n">current</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"BRAIN_NAME"</span><span class="p">,</span> <span class="s2">"second-brain"</span><span class="p">)</span>
+        <span class="n">entry</span> <span class="o">=</span> <span class="nb">next</span><span class="p">((</span><span class="n">b</span> <span class="k">for</span> <span class="n">b</span> <span class="ow">in</span> <span class="n">brains</span><span class="o">.</span><span class="n">list_brains</span><span class="p">()</span> <span class="k">if</span> <span class="n">b</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span> <span class="o">==</span> <span class="n">current</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">({</span><span class="s2">"brain"</span><span class="p">:</span> <span class="n">entry</span><span class="p">,</span> <span class="s2">"tools"</span><span class="p">:</span> <span class="p">[</span><span class="n">t</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">TOOLS</span><span class="p">]})</span>
+    <span class="k">if</span> <span class="n">uri</span> <span class="o">==</span> <span class="s2">"brain://notes"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">_note_index</span><span class="p">())</span>
+    <span class="k">if</span> <span class="n">uri</span> <span class="o">==</span> <span class="s2">"brain://domain"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">domain</span><span class="o">.</span><span class="n">overview</span><span class="p">())</span>
+    <span class="k">raise</span> <span class="ne">KeyError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"unknown resource: </span><span class="si">{</span><span class="n">uri</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="reply">
+<a class="viewcode-back" href="../../api.html#app.mcp_server.reply">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="n">result</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">error</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Serialize one JSON-RPC 2.0 response line (result XOR error) for stdout."""</span>
+    <span class="n">msg</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"jsonrpc"</span><span class="p">:</span> <span class="s2">"2.0"</span><span class="p">,</span> <span class="s2">"id"</span><span class="p">:</span> <span class="n">rid</span><span class="p">}</span>
+    <span class="k">if</span> <span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">msg</span><span class="p">[</span><span class="s2">"error"</span><span class="p">]</span> <span class="o">=</span> <span class="n">error</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">msg</span><span class="p">[</span><span class="s2">"result"</span><span class="p">]</span> <span class="o">=</span> <span class="n">result</span>
+    <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span> <span class="o">+</span> <span class="s2">"</span><span class="se">\n</span><span class="s2">"</span></div>
+
+
+
+<div class="viewcode-block" id="handle">
+<a class="viewcode-back" href="../../api.html#app.mcp_server.handle">[docs]</a>
+<span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">req</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One JSON-RPC request -&gt; one reply line (None for notifications). Testable without stdio."""</span>
+    <span class="n">method</span><span class="p">,</span> <span class="n">rid</span><span class="p">,</span> <span class="n">params</span> <span class="o">=</span> <span class="n">req</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"method"</span><span class="p">),</span> <span class="n">req</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"id"</span><span class="p">),</span> <span class="n">req</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"params"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{}</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"initialize"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">reply</span><span class="p">(</span>
+            <span class="n">rid</span><span class="p">,</span>
+            <span class="p">{</span>
+                <span class="s2">"protocolVersion"</span><span class="p">:</span> <span class="s2">"2024-11-05"</span><span class="p">,</span>
+                <span class="s2">"serverInfo"</span><span class="p">:</span> <span class="p">{</span>
+                    <span class="o">**</span><span class="n">SERVER_INFO</span><span class="p">,</span>
+                    <span class="s2">"name"</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"second-brain:</span><span class="si">{</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'BRAIN_NAME'</span><span class="p">,</span><span class="w"> </span><span class="s1">'second-brain'</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
+                <span class="p">},</span>
+                <span class="s2">"capabilities"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"tools"</span><span class="p">:</span> <span class="p">{},</span> <span class="s2">"resources"</span><span class="p">:</span> <span class="p">{}},</span>
+            <span class="p">},</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"notifications/initialized"</span><span class="p">,</span> <span class="s2">"notifications/cancelled"</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"ping"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="p">{})</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"tools/list"</span><span class="p">:</span>
+        <span class="n">audit</span><span class="p">(</span><span class="s2">"mcp:client"</span><span class="p">,</span> <span class="s2">"mcp_call"</span><span class="p">,</span> <span class="s2">"tools/list"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="p">{</span><span class="s2">"tools"</span><span class="p">:</span> <span class="n">TOOLS</span><span class="p">})</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"resources/list"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="p">{</span><span class="s2">"resources"</span><span class="p">:</span> <span class="n">RESOURCES</span><span class="p">})</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"resources/templates/list"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="p">{</span><span class="s2">"resourceTemplates"</span><span class="p">:</span> <span class="p">[]})</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"resources/read"</span><span class="p">:</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">text</span> <span class="o">=</span> <span class="k">await</span> <span class="n">read_resource</span><span class="p">(</span><span class="n">params</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"uri"</span><span class="p">,</span> <span class="s2">""</span><span class="p">))</span>
+            <span class="k">return</span> <span class="n">reply</span><span class="p">(</span>
+                <span class="n">rid</span><span class="p">,</span>
+                <span class="p">{</span><span class="s2">"contents"</span><span class="p">:</span> <span class="p">[{</span><span class="s2">"uri"</span><span class="p">:</span> <span class="n">params</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"uri"</span><span class="p">,</span> <span class="s2">""</span><span class="p">),</span> <span class="s2">"mimeType"</span><span class="p">:</span> <span class="s2">"application/json"</span><span class="p">,</span> <span class="s2">"text"</span><span class="p">:</span> <span class="n">text</span><span class="p">}]},</span>
+            <span class="p">)</span>
+        <span class="k">except</span> <span class="ne">KeyError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="n">error</span><span class="o">=</span><span class="p">{</span><span class="s2">"code"</span><span class="p">:</span> <span class="o">-</span><span class="mi">32002</span><span class="p">,</span> <span class="s2">"message"</span><span class="p">:</span> <span class="nb">str</span><span class="p">(</span><span class="n">e</span><span class="p">)})</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"prompts/list"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="p">{</span><span class="s2">"prompts"</span><span class="p">:</span> <span class="p">[]})</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"tools/call"</span><span class="p">:</span>
+        <span class="n">tname</span><span class="p">,</span> <span class="n">targs</span> <span class="o">=</span> <span class="n">params</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"name"</span><span class="p">,</span> <span class="s2">""</span><span class="p">),</span> <span class="n">params</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"arguments"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{}</span>
+        <span class="n">audit</span><span class="p">(</span><span class="s2">"mcp:client"</span><span class="p">,</span> <span class="s2">"mcp_call"</span><span class="p">,</span> <span class="n">tname</span><span class="p">,</span> <span class="p">{</span><span class="s2">"args"</span><span class="p">:</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="nb">str</span><span class="p">(</span><span class="n">v</span><span class="p">)[:</span><span class="mi">100</span><span class="p">]</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">targs</span><span class="o">.</span><span class="n">items</span><span class="p">()}})</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">text</span> <span class="o">=</span> <span class="k">await</span> <span class="n">call_tool</span><span class="p">(</span><span class="n">tname</span><span class="p">,</span> <span class="n">targs</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="p">{</span><span class="s2">"content"</span><span class="p">:</span> <span class="p">[{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"text"</span><span class="p">,</span> <span class="s2">"text"</span><span class="p">:</span> <span class="n">text</span><span class="p">}]})</span>
+        <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="n">error</span><span class="o">=</span><span class="p">{</span><span class="s2">"code"</span><span class="p">:</span> <span class="o">-</span><span class="mi">32000</span><span class="p">,</span> <span class="s2">"message"</span><span class="p">:</span> <span class="nb">str</span><span class="p">(</span><span class="n">e</span><span class="p">)})</span>
+    <span class="k">return</span> <span class="n">reply</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="n">error</span><span class="o">=</span><span class="p">{</span><span class="s2">"code"</span><span class="p">:</span> <span class="o">-</span><span class="mi">32601</span><span class="p">,</span> <span class="s2">"message"</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"no method </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">"</span><span class="p">})</span></div>
+
+
+
+<div class="viewcode-block" id="main">
+<a class="viewcode-back" href="../../api.html#app.mcp_server.main">[docs]</a>
+<span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Serve one brain over stdio: one JSON-RPC request per line in, one reply line out, until</span>
+<span class="sd">    stdin closes. BRAIN_USER picks whose brain (default "default"); an unknown one exits 1."""</span>
+    <span class="c1"># one stdio process serves one brain: BRAIN_USER picks whose brain (default: "default")</span>
+    <span class="n">user</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"BRAIN_USER"</span><span class="p">,</span> <span class="s2">"default"</span><span class="p">)</span>
+    <span class="n">identity</span><span class="o">.</span><span class="n">ensure</span><span class="p">()</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">identity</span><span class="o">.</span><span class="n">user_exists</span><span class="p">(</span><span class="n">user</span><span class="p">):</span>
+        <span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="sa">f</span><span class="s2">"unknown user: </span><span class="si">{</span><span class="n">user</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span>
+        <span class="n">sys</span><span class="o">.</span><span class="n">exit</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="n">identity</span><span class="o">.</span><span class="n">current_user</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="n">user</span><span class="p">)</span>
+    <span class="n">db</span><span class="o">.</span><span class="n">init</span><span class="p">()</span>
+    <span class="n">loop</span> <span class="o">=</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">get_event_loop</span><span class="p">()</span>
+    <span class="n">reader</span> <span class="o">=</span> <span class="n">sys</span><span class="o">.</span><span class="n">stdin</span>
+    <span class="n">out</span> <span class="o">=</span> <span class="n">sys</span><span class="o">.</span><span class="n">stdout</span>
+    <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
+        <span class="n">line</span> <span class="o">=</span> <span class="k">await</span> <span class="n">loop</span><span class="o">.</span><span class="n">run_in_executor</span><span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="n">reader</span><span class="o">.</span><span class="n">readline</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">line</span><span class="p">:</span>
+            <span class="k">break</span>
+        <span class="n">line</span> <span class="o">=</span> <span class="n">line</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">line</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">req</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">line</span><span class="p">)</span>
+        <span class="k">except</span> <span class="n">json</span><span class="o">.</span><span class="n">JSONDecodeError</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="n">resp</span> <span class="o">=</span> <span class="k">await</span> <span class="n">handle</span><span class="p">(</span><span class="n">req</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">resp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">out</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="n">resp</span><span class="p">)</span>
+            <span class="n">out</span><span class="o">.</span><span class="n">flush</span><span class="p">()</span></div>
+
+
+
+<span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">"__main__"</span><span class="p">:</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">sys</span><span class="o">.</span><span class="n">argv</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="mi">3</span> <span class="ow">and</span> <span class="n">sys</span><span class="o">.</span><span class="n">argv</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="s2">"--brain"</span><span class="p">:</span>
+        <span class="c1"># resolve the named graph and re-exec with its env: module-level config reads env</span>
+        <span class="c1"># at import time, so a fresh process is the honest way to switch brains</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">entry</span> <span class="o">=</span> <span class="n">brains</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">sys</span><span class="o">.</span><span class="n">argv</span><span class="p">[</span><span class="mi">2</span><span class="p">])</span>
+        <span class="k">except</span> <span class="ne">KeyError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span>
+            <span class="n">sys</span><span class="o">.</span><span class="n">exit</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">env</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="o">**</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">,</span>
+            <span class="s2">"BRAIN_NAME"</span><span class="p">:</span> <span class="n">sys</span><span class="o">.</span><span class="n">argv</span><span class="p">[</span><span class="mi">2</span><span class="p">],</span>
+            <span class="s2">"BRAIN_DATA_DIR"</span><span class="p">:</span> <span class="n">entry</span><span class="p">[</span><span class="s2">"data_dir"</span><span class="p">],</span>
+            <span class="s2">"BRAIN_USER"</span><span class="p">:</span> <span class="n">entry</span><span class="p">[</span><span class="s2">"user"</span><span class="p">],</span>
+        <span class="p">}</span>
+        <span class="k">if</span> <span class="n">entry</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"source_dir"</span><span class="p">):</span>
+            <span class="n">env</span><span class="p">[</span><span class="s2">"BRAIN_SOURCES_ROOT"</span><span class="p">]</span> <span class="o">=</span> <span class="n">entry</span><span class="p">[</span><span class="s2">"source_dir"</span><span class="p">]</span>  <span class="c1"># the knob add_folder/scan resolve against</span>
+            <span class="n">env</span><span class="p">[</span><span class="s2">"BRAIN_SOURCE_DIR"</span><span class="p">]</span> <span class="o">=</span> <span class="n">entry</span><span class="p">[</span><span class="s2">"source_dir"</span><span class="p">]</span>  <span class="c1"># legacy alias</span>
+        <span class="n">os</span><span class="o">.</span><span class="n">execvpe</span><span class="p">(</span><span class="n">sys</span><span class="o">.</span><span class="n">executable</span><span class="p">,</span> <span class="p">[</span><span class="n">sys</span><span class="o">.</span><span class="n">executable</span><span class="p">,</span> <span class="s2">"-m"</span><span class="p">,</span> <span class="s2">"app.mcp_server"</span><span class="p">],</span> <span class="n">env</span><span class="p">)</span>
+    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+</pre></div>
+
+          </div>
+          
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+<h1 class="logo"><a href="../../index.html">second-brain</a></h1>
+
+
+
+<p class="blurb">self-evolving knowledge graph for research papers</p>
+
+
+
+
+<p>
+<iframe src="https://ghbtns.com/github-btn.html?user=second-brain&repo=second-brain&type=watch&count=true&size=large&v=2"
+  allowtransparency="true" frameborder="0" scrolling="0" width="200px" height="35px"></iframe>
+</p>
+
+
+
+
+
+
+<search id="searchbox" style="display: none" role="search">
+    <div class="searchformwrapper">
+    <form class="search" action="../../search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script><h3>Navigation</h3>
+<p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../tutorial.html">Tutorial: from a pile of papers to a literature review</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../self-evolution.html">Self-evolution: how the brain grows and adapts</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../performance.html">Efficiency notes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api.html">API reference</a></li>
+</ul>
+
+<div class="relations">
+<h3>Related Topics</h3>
+<ul>
+  <li><a href="../../index.html">Documentation overview</a><ul>
+  <li><a href="../index.html">Module code</a><ul>
+  </ul></li>
+  </ul></li>
+</ul>
+</div>
+
+
+
+
+
+
+
+
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="footer">
+      &#169;2026.
+      
+      |
+      Powered by <a href="https://www.sphinx-doc.org/">Sphinx 9.1.1</a>
+      &amp; <a href="https://alabaster.readthedocs.io">Alabaster 1.0.0</a>
+      
+    </div>
+
+    
+
+    
+  </body>
+</html>

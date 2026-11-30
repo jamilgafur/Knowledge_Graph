@@ -1,0 +1,2 @@
+# docs build: sphinx only — app imports are mocked (see conf.py)
+sphinx>=8,<10

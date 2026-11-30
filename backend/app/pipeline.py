@@ -1,65 +1,131 @@
-"""Scan + ingest orchestration. One file flows: extract -> chunk -> embed -> note -> edges."""
+"""Scan + ingest orchestration. One file flows: extract -> chunk -> embed -> note -> edges.
+A scan covers every folder of the current user (or one folder when folder_id is given)."""
 
 from __future__ import annotations
 
 import json
+import threading
+from pathlib import Path
 
-from . import config, db
+from . import adapt, config, db, identity
 from . import tags as tagmod
 from .audit import audit
 from .ingest import chunker, extractors, linker, notes, scanner
 from .jobs import Job
 from .ollama_client import embed
 
+_INGEST_LOCK = threading.Lock()  # edge rebuilds are delete-all + re-insert; never two at once
 
-async def scan_and_ingest(job: Job, paths: list[str] | None = None) -> None:
-    """Full rescan diff (or explicit relative paths), ingesting what changed."""
-    job.progress(0.02, "walking source")
-    manifest = scanner.walk_source()
-    known = scanner.known_hashes()
-    d = scanner.diff(manifest, known)
-    if paths:
-        targets = [p for p in paths if p in manifest]
-        missing = []
-    else:
-        targets = d["new"] + d["changed"] + d["retry"]
-        missing = d["missing"]
-    # frame budget: cap LLM work per pass; the rest is retried by the next scan (hash-gated,
-    # so "indexed" files are never re-dozed — interrupted/errored ones come back automatically)
+EMBED_BATCH = 32  # bounded request size: a 500-chunk PDF must not become one huge embed call
+
+
+def _batched(items: list, size: int):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _folders_to_scan(folder_id: int | None) -> tuple[list[dict], list[dict]]:
+    """Folders eligible for a scan: owned by the user, matching folder_id, and with a
+    root that exists right now. A missing root (unmounted drive, renamed dir) is skipped —
+    an empty walk would otherwise diff every file in the folder as deleted and stamp all
+    its notes stale."""
+    active, skipped = [], []
+    for f in identity.folders_for():
+        if folder_id and f["id"] != folder_id:
+            continue
+        (active if Path(f["root"]).is_dir() else skipped).append(f)
+    return active, skipped
+
+
+async def scan_and_ingest(job: Job, paths: list[str] | None = None, folder_id: int | None = None) -> None:
+    """Full rescan diff (or explicit relative paths), ingesting what changed, per folder."""
+    folders, skipped_folders = _folders_to_scan(folder_id)
+    for f in skipped_folders:
+        audit("system", "folder_skip", f["root"], {"reason": "root missing", "folder": f["name"]})
+    if not folders:
+        names = ", ".join(f["name"] for f in skipped_folders)
+        skipped = f" (skipped missing: {names})" if names else ""
+        job.progress(1.0, f"no folders configured{skipped}")
+        return
     batch_limit = config.get().get("scan_batch_limit", 50)
-    skipped = max(0, len(targets) - batch_limit)
-    targets = targets[:batch_limit]
-    scanner.mark_missing(missing)
+    plans = []  # (folder, manifest, targets, missing, skipped)
+    for f in folders:
+        known = scanner.known_hashes(f["id"])
+        manifest = scanner.walk_source(Path(f["root"]), known)
+        d = scanner.diff(manifest, known)
+        if paths:
+            targets = [p for p in paths if p in manifest]
+            missing = []
+        else:
+            targets = d["new"] + d["changed"] + d["retry"]
+            missing = d["missing"]
+        # frame budget: cap LLM work per pass; the rest is retried by the next scan
+        # (hash-gated, so "indexed" files are never re-done — errors come back automatically)
+        skipped = max(0, len(targets) - batch_limit)
+        scanner.mark_missing(f["id"], missing)
+        plans.append((f, manifest, targets[:batch_limit], missing, skipped))
     audit(
         "system",
         "scan",
-        f"{len(targets)} to ingest",
-        {"new": len(d["new"]), "changed": len(d["changed"]), "missing": len(missing)},
+        f"{sum(len(p[2]) for p in plans)} to ingest",
+        {
+            "folders": len(plans),
+            "new": sum(len(p[2]) for p in plans),
+            "missing": sum(len(p[3]) for p in plans),
+        },
     )
-    if not targets:
+    total = sum(len(p[2]) for p in plans)
+    if not total:
+        for f, *_ in plans:
+            identity.touch_folder_scan(f["id"])
         job.progress(1.0, "nothing to do")
         return
-    for i, rel in enumerate(targets):
-        job.check_cancelled()
-        job.progress(0.05 + 0.9 * i / len(targets), rel)
-        try:
-            await ingest_one(rel, manifest[rel])
-        except Exception as e:  # keep batch going; error is on the file row
-            db.run("UPDATE files SET status='error', error=? WHERE path=?", (str(e)[:500], rel))
-            audit("system", "ingest_error", rel, {"error": str(e)})
+    done = 0
+    for f, manifest, targets, _missing, _sk in plans:
+        for rel in targets:
+            job.check_cancelled()
+            job.progress(0.05 + 0.9 * done / total, f"{f['name']}:{rel}")
+            try:
+                await ingest_one(f, rel, manifest[rel])
+            except Exception as e:  # keep batch going; error is on the file row
+                db.run(
+                    "UPDATE files SET status='error', error=? WHERE folder_id=? AND path=?",
+                    (str(e)[:500], f["id"], rel),
+                )
+                audit("system", "ingest_error", rel, {"error": str(e), "folder": f["name"]})
+            done += 1
+        identity.touch_folder_scan(f["id"])
     job.progress(0.96, "rebuilding edges")
-    wl = linker.rebuild_wikilink_edges()
-    se = linker.rebuild_semantic_edges()
-    audit("system", "edges_rebuilt", "", {"wikilink": wl, "semantic": se})
+    counts = linker.rebuild_all()
+    audit("system", "edges_rebuilt", "", {**counts, "after": "scan"})
+    skipped = sum(p[4] for p in plans)
     tail = f" ({skipped} more queued for the next scan)" if skipped else ""
-    job.progress(1.0, f"done: {len(targets)} ingested{tail}")
+    job.progress(1.0, f"done: {total} ingested{tail}")
 
 
-async def ingest_one(rel: str, info: dict) -> None:
+async def evolve(job: Job) -> None:
+    """Self-evolution pass: recompute every edge kind so the graph keeps refining its
+    connections even when no document changed (vectors/notes drift as the corpus does)."""
+    job.progress(0.1, "recomputing connections")
+    counts = linker.rebuild_all()
+    job.progress(0.6, "adapting to usage")
+    usage = adapt.adapt()  # usage edges from engagement: the graph grows and forgets
+    audit("system", "edges_rebuilt", "", {**counts, **usage, "after": "evolve"})
+    job.progress(1.0, f"graph evolved: {sum(counts.values())} edges, {usage['usage_edges']} usage")
+
+
+async def ingest_one(folder: dict, rel: str, info: dict) -> None:
+    """Ingest one file end to end: extract -> replace chunks -> embed -> synthesize note ->
+    propose tags -> auto-drill parts. Marks the file 'indexed' at the end. A failed embedding
+    raises, leaving the file 'error' for the next scan to retry; a failed drill is only audited
+    (the note itself is already good)."""
     from .organize import safe_source  # single, correct path-escape guard (see audit notes)
 
-    path = safe_source(rel)
-    file_id = scanner.upsert_file(rel, info, status="indexing")
+    path = safe_source(Path(folder["root"]), rel)
+    prior = db.one("SELECT id, sha256 FROM files WHERE folder_id=? AND path=?", (folder["id"], rel))
+    file_id = scanner.upsert_file(folder["id"], rel, info, status="indexing")
+    if prior and prior["sha256"] != info["sha256"]:
+        notes.stale_children(file_id)  # drilled ideas describe the OLD content now
     # 1. extract
     ext = extractors.extract(path)
     db.run(
@@ -86,15 +152,19 @@ async def ingest_one(rel: str, info: dict) -> None:
             r["id"]
             for r in c.execute("SELECT id FROM chunks WHERE file_id=? ORDER BY seq", (file_id,)).fetchall()
         ]
-    # 3. embed chunks
+    # 3. embed chunks (bounded batches; a failed embedding must fail the file, not hide it)
     if db.vec_enabled() and chunk_ids:
-        vecs = await embed([c["text"] for c in chunks], subject=rel)
-        if vecs:
-            with db.conn() as c:
-                c.executemany(
-                    "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
-                    [(cid, json.dumps(v)) for cid, v in zip(chunk_ids, vecs)],
-                )
+        vecs: list = []
+        for batch in _batched([c["text"] for c in chunks], EMBED_BATCH):
+            got = await embed(batch, subject=rel)
+            if len(got) != len(batch):
+                raise RuntimeError("embedding failed or short (model down?) — left un-indexed for retry")
+            vecs.extend(got)
+        with db.conn() as c:
+            c.executemany(
+                "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
+                [(cid, json.dumps(v)) for cid, v in zip(chunk_ids, vecs)],
+            )
     # 4. note synthesis
     known_titles = [r["title"] for r in db.q("SELECT title FROM notes WHERE stale=0")]
     synth = await notes.synthesize_note(
@@ -112,7 +182,16 @@ async def ingest_one(rel: str, info: dict) -> None:
     await notes.embed_note(note_id, synth["title"], synth["summary"])
     await tagmod.propose_tags(note_id, synth["suggested_tags"])
     db.run("UPDATE files SET status='indexed', indexed_at=datetime('now') WHERE id=?", (file_id,))
-    audit("system", "ingest", rel, {"note": slug, "chunks": len(chunks)})
+    # 6. auto-breakdown: a document with substance becomes a parent note + its parts
+    #    (methods, metrics, related work, ...) instead of one opaque node
+    if sum(len(c["text"]) for c in chunks) >= 300:
+        from .ingest.drill import drill_one
+
+        try:
+            await drill_one(slug)
+        except Exception as e:  # the note is indexed; a breakdown failure must not fail the file
+            audit("system", "drill_error", slug, {"error": str(e)[:300], "auto": True})
+    audit("system", "ingest", rel, {"note": slug, "chunks": len(chunks), "folder": folder["name"]})
 
 
 async def dispatch(kind: str, payload: dict, job: Job) -> None:
@@ -121,11 +200,16 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
     from .ingest import drill
 
     if kind in ("scan", "reindex"):
-        await scan_and_ingest(job, payload.get("paths"))
+        with _INGEST_LOCK:
+            await scan_and_ingest(job, payload.get("paths"), payload.get("folder_id"))
+    elif kind == "evolve":
+        with _INGEST_LOCK:  # edge rebuilds are delete-all + re-insert
+            await evolve(job)
     elif kind == "retag":
         await tagmod.retag_job(payload["tag"], job)
     elif kind == "drill":
-        await drill.drill_job(payload["slugs"], job)
+        with _INGEST_LOCK:  # drill rebuilds edges too
+            await drill.drill_job(payload["slugs"], job)
     elif kind == "organize":
         await organize.apply_job(payload, job)
     else:

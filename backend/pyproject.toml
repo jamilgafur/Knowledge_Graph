@@ -11,6 +11,7 @@ select = [
     "F",   # pyflakes (unused imports/vars, undefined names)
     "I",   # isort (import order)
     "B",   # flake8-bugbear (real bug patterns)
+    "D1",  # pydocstyle: missing docstrings (documentation gate)
 ]
 ignore = [
     "E741",  # ambiguous names in a small codebase that names after SQL columns

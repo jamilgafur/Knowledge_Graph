@@ -1,19 +1,28 @@
 """Pure-logic tests (no LLM, no external services). Run: python tests/test_core.py"""
 
+import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
+# app.config reads these at import time: point the whole test run at a throwaway sandbox
+_DATA = tempfile.mkdtemp(prefix="brain-test-data-")
+_SRCS = tempfile.mkdtemp(prefix="brain-test-srcs-")
+os.environ.setdefault("BRAIN_DATA_DIR", _DATA)
+os.environ.setdefault("BRAIN_SOURCES_ROOT", _SRCS)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.ingest.chunker import _split_headings, chunk_text
 from app.ingest.drill import parse_ideas
 from app.ingest.notes import slugify
-from app.ingest.scanner import diff
+from app.ingest.scanner import _ignored, diff, safe_upload_name
 
 ok = 0
 
 
 def check(name: str, cond: bool) -> None:
+    """Assert one condition and count it toward the run total; the name identifies the failure."""
     global ok
     assert cond, f"FAIL: {name}"
     ok += 1
@@ -51,7 +60,26 @@ check("diff new", d["new"] == ["b.md"])
 check("diff changed", d["changed"] == ["c.txt"])
 check("diff unchanged", d["unchanged"] == ["a.pdf"])
 check("diff missing", d["missing"] == ["gone.html"])
+
+# --- upload name validation (trust boundary) ---
+check("upload strips traversal", safe_upload_name("../../etc/passwd.pdf") == "passwd.pdf")
+check("upload strips backslash traversal", safe_upload_name("..\\..\\evil.pdf") == "evil.pdf")
+check("upload keeps plain name", safe_upload_name("notes 2024.pdf") == "notes 2024.pdf")
+for bad in ("", "   ", "..", "run.exe", "noext", ".pdf", "../../x"):
+    try:
+        safe_upload_name(bad)
+    except ValueError:
+        continue
+    raise AssertionError(f"FAIL: upload accepts {bad!r}")
+ok += 1
+print("  ok upload rejects bad names")
 check("diff retries errored file with same hash", d["retry"] == ["broken.pdf"])
+
+# --- .brainignore (gitignore-lite) ---
+check("ignore glob match", _ignored("build/report.pdf", ["*.pdf"]))
+check("ignore dir prefix", _ignored("tmp/x.pdf", ["tmp/"]))
+check("ignore nested dir", _ignored(".git/objects/x.md", [".git/*"]))
+check("ignore no match", not _ignored("notes/a.pdf", ["*.md"]))
 
 # --- slugify ---
 check("slug basic", slugify("Attention Is All You Need!") == "attention-is-all-you-need")
@@ -69,5 +97,392 @@ check("idea default fields", good[1]["summary"] == "" and good[1]["key_points"] 
 check("rejects garbage", parse_ideas("not json at all") == [])
 check("rejects non-list", parse_ideas('{"title":"x"}') == [])
 check("caps at 8", len(parse_ideas("[" + ",".join('{"title":"t%d"}' % i for i in range(12)) + "]")) == 8)
+
+# --- multi-user / multi-folder (real sqlite in the sandbox) ---
+from app import config, db, identity
+from app.ingest import scanner
+
+(Path(_SRCS) / "papers").mkdir()
+(Path(_SRCS) / "books").mkdir()
+db.init()  # seeds user "default" + a folder at the sources root
+folders = identity.folders_for("default")
+check("seeded one user", len(identity.list_users()) == 1)
+check("seeded one folder", len(folders) == 1)
+
+f1 = folders[0]["id"]
+f2 = identity.add_folder("default", "papers", "papers")["id"]
+info = {"sha256": "aa", "mtime": 1, "size": 1, "ext": ".md"}
+i1 = scanner.upsert_file(f1, "same.md", info, "indexed")
+i2 = scanner.upsert_file(f2, "same.md", info, "indexed")
+check("same relpath in two folders -> two file rows", i1 != i2)
+check(
+    "known_hashes is folder-scoped",
+    set(scanner.known_hashes(f2)) == {"same.md"},
+)
+
+# folder path safety (trust boundary)
+try:
+    identity.add_folder("default", "evil", "..")
+    escaped = True
+except ValueError:
+    escaped = False
+check("folder path escape rejected", escaped is False)
+try:
+    identity.add_folder("default", "missing", "no-such-dir")
+    exists = True
+except ValueError:
+    exists = False
+check("nonexistent folder rejected", exists is False)
+
+# per-user isolation: tags, files, config
+db.run("INSERT INTO tags(name) VALUES ('default-tag')")
+config.patch({"retag_shortlist": 33})
+identity.create_user("alice")
+db.init()
+
+try:
+    identity.create_user("alice")
+    dup = True
+except ValueError:
+    dup = False
+check("duplicate user rejected", dup is False)
+
+identity.current_user.set("alice")
+check("new user starts with zero tags", db.one("SELECT COUNT(*) AS n FROM tags")["n"] == 0)
+check("new user starts with zero files", db.one("SELECT COUNT(*) AS n FROM files")["n"] == 0)
+check("new user gets default settings", config.get()["retag_shortlist"] == 150)
+db.run("INSERT INTO tags(name) VALUES ('alice-tag')")
+
+identity.current_user.set("default")
+names = {r["name"] for r in db.q("SELECT name FROM tags")}
+check("default user keeps only own tags", names == {"default-tag"})
+check("per-user settings stick", config.get()["retag_shortlist"] == 33)
+identity.current_user.set("alice")
+alice_tags = {r["name"] for r in db.q("SELECT name FROM tags")}
+check("alice sees only her tags", alice_tags == {"alice-tag"})
+identity.current_user.set("default")
+
+# jobs are global rows filtered per user
+db.grun("INSERT INTO jobs(id, user_slug, kind) VALUES ('j1', 'alice', 'scan')")
+hidden = db.gone("SELECT id FROM jobs WHERE id='j1' AND user_slug='default'")
+check("alice's job hidden from default", hidden is None)
+visible = db.gone("SELECT id FROM jobs WHERE id='j1' AND user_slug='alice'")
+check("alice's job visible to alice", visible is not None)
+
+# --- files rebuild interrupted mid-migration recovers (cost real data once) ---
+from app.pipeline import _folders_to_scan
+
+identity.create_user("bob")
+db.init()
+bob_fid = identity.add_folder("bob", "books", "books")["id"]
+identity.current_user.set("bob")
+with db.conn() as c:
+    c.executescript(
+        """DROP TABLE files;
+        CREATE TABLE files_old (
+          id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, sha256 TEXT NOT NULL,
+          mtime REAL NOT NULL, size INTEGER NOT NULL, type TEXT NOT NULL, title TEXT,
+          meta_json TEXT DEFAULT '{}', status TEXT NOT NULL DEFAULT 'new', error TEXT,
+          added_at TEXT DEFAULT (datetime('now')), indexed_at TEXT);
+        INSERT INTO files_old(path, sha256, mtime, size, type, status)
+          VALUES ('a.md', 'h1', 1, 1, '.md', 'indexed'), ('b.pdf', 'h2', 1, 1, '.pdf', 'error');
+        CREATE TABLE files (
+          id INTEGER PRIMARY KEY,
+          folder_id INTEGER NOT NULL DEFAULT 1,
+          path TEXT NOT NULL,
+          sha256 TEXT NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL,
+          type TEXT NOT NULL, title TEXT, meta_json TEXT DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'new', error TEXT,
+          added_at TEXT DEFAULT (datetime('now')), indexed_at TEXT,
+          UNIQUE(folder_id, path));"""
+    )
+db._init_current()  # must finish the stranded copy, then drop files_old
+rows = db.q("SELECT path, folder_id, status FROM files ORDER BY path")
+check("interrupted files rebuild recovered rows", [r["path"] for r in rows] == ["a.md", "b.pdf"])
+check("recovered rows land on first folder", all(r["folder_id"] == bob_fid for r in rows))
+check(
+    "files_old dropped after recovery",
+    db.one("SELECT name FROM sqlite_master WHERE name='files_old'") is None,
+)
+
+# --- scan skips folders whose root is missing (must not mark files stale) ---
+with identity.gconn() as c:
+    c.execute("INSERT INTO folders(user_slug, name, root) VALUES ('bob', 'gone', '/nonexistent-xyz')")
+active, skipped = _folders_to_scan(None)
+check("existing folder stays active", [f["name"] for f in active] == ["books"])
+check("missing root is skipped", [f["name"] for f in skipped] == ["gone"])
+_, skipped_only = _folders_to_scan(skipped[0]["id"])
+check("folder_id targeting respected before skip", [f["name"] for f in skipped_only] == ["gone"])
+identity.current_user.set("default")
+
+# --- settings gate: wrong type rejected, quotes/backslashes round-trip through TOML ---
+try:
+    config.patch({"retag_shortlist": "33"})
+    bad_type = True
+except ValueError:
+    bad_type = False
+check("non-int setting rejected", bad_type is False)
+check("rejected setting not persisted", config.get()["retag_shortlist"] == 33)
+weird = 'x"\\yz'
+config.patch({"models": {"chat": weird}})
+check("quotes/backslashes survive TOML round-trip", config.load()["models"]["chat"] == weird)
+config.patch({"models": {"chat": config.DEFAULTS["models"]["chat"]}})
+
+# --- FTS search must not 500 on quotes in the query ---
+from app.retrieval import _fts
+
+check("quoted query does not raise", _fts('the "attention" mechanism', 20) == [])
+
+# --- tagging one note must not fire a corpus-wide retag job ---
+from app.tags import add_note_tag
+
+db.run("INSERT INTO notes(slug, title) VALUES ('tnote', 'Test note')")
+n_retag = db.gone("SELECT COUNT(*) AS n FROM jobs WHERE kind='retag'")["n"]
+add_note_tag("tnote", "My Tag!")
+check(
+    "note tagging fires no retag job",
+    db.gone("SELECT COUNT(*) AS n FROM jobs WHERE kind='retag'")["n"] == n_retag,
+)
+linked = db.one(
+    "SELECT actor, pending FROM note_tags WHERE note_id=(SELECT id FROM notes WHERE slug='tnote')"
+    " AND tag_id=(SELECT id FROM tags WHERE name='my-tag')"
+)
+check("tag cleaned + linked to the note", linked["actor"] == "user" and linked["pending"] == 0)
+
+# --- a running scan blocks a second overlapping one (edge rebuilds would tear) ---
+from app.jobs import submit
+
+db.grun("INSERT INTO jobs(id, user_slug, kind, status) VALUES ('f1', 'default', 'scan', 'running')")
+check("second scan returns the running job", submit("scan") == "f1")
+targeted = submit("scan", {"paths": ["x.md"]})
+check("targeted ingest is never swallowed", targeted != "f1")
+check("full scan not deduped to a targeted one", submit("scan") == "f1")
+db.grun("DELETE FROM jobs WHERE id IN ('f1', ?)", (targeted,))
+
+# --- one backlink row per note even when both edge kinds connect the pair ---
+from app.ingest.linker import backlinks
+
+db.run("INSERT INTO notes(slug, title) VALUES ('bl-a', 'A')")
+db.run("INSERT INTO notes(slug, title) VALUES ('bl-b', 'B')")
+bl_ids = {r["slug"]: r["id"] for r in db.q("SELECT id, slug FROM notes WHERE slug LIKE 'bl-%'")}
+for kind in ("wikilink", "semantic"):
+    db.run(
+        "INSERT INTO edges(src_note, dst_note, kind) VALUES (?, ?, ?)",
+        (bl_ids["bl-a"], bl_ids["bl-b"], kind),
+    )
+one_row = [r for r in backlinks(bl_ids["bl-b"]) if r["slug"] == "bl-a"]
+check(
+    "backlinks dedupe across kinds",
+    len(one_row) == 1 and "wikilink" in one_row[0]["kind"] and "semantic" in one_row[0]["kind"],
+)
+
+# --- review swipe undo must restore the exact prior tag state ---
+from app.review import record, undo
+
+
+def tag_row(tag: str):
+    """note_tags actor/pending for the test note 'tnote' + the given tag, None when unlinked."""
+    return db.one(
+        "SELECT actor, pending FROM note_tags WHERE note_id=(SELECT id FROM notes WHERE slug='tnote')"
+        " AND tag_id=(SELECT id FROM tags WHERE name=?)",
+        (tag,),
+    )
+
+
+record("tnote", "swipe-tag", "because", "accept")
+check("accept applies tag", tag_row("swipe-tag") is not None)
+undo()
+check("undo accept removes it", tag_row("swipe-tag") is None)
+record("tnote", "my-tag", "not a fit", "reject")
+check("reject removes existing tag", tag_row("my-tag") is None)
+undo()
+restored = tag_row("my-tag")
+check("undo reject restores prior row", restored is not None and restored["actor"] == "user")
+
+# --- legacy tables with dangling 'files_old' FK refs get rewritten in place ---
+identity.create_user("carol")
+db.init()
+identity.current_user.set("carol")
+with db.conn() as c:
+    c.executescript("""
+        PRAGMA foreign_keys=OFF;
+        DROP TABLE notes;
+        DROP TABLE chunks;
+        CREATE TABLE notes (
+          id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL,
+          file_id INTEGER REFERENCES "files_old"(id) ON DELETE SET NULL,
+          parent_id INTEGER REFERENCES notes(id) ON DELETE CASCADE, level INTEGER DEFAULT 0,
+          title TEXT NOT NULL, summary TEXT DEFAULT '', body_md TEXT DEFAULT '',
+          version INTEGER DEFAULT 1, stale INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE chunks (
+          id INTEGER PRIMARY KEY,
+          file_id INTEGER NOT NULL REFERENCES "files_old"(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL, heading_path TEXT DEFAULT '', text TEXT NOT NULL,
+          page INTEGER, offset_start INTEGER DEFAULT 0
+        );
+        INSERT INTO notes(slug, title) VALUES ('carol-note', 'Carol');
+        INSERT INTO chunks(file_id, seq, text) VALUES (1, 0, 'carol chunk');
+        PRAGMA foreign_keys=ON;
+    """)
+db._init_current()
+notes_sql = db.one("SELECT sql FROM sqlite_master WHERE name='notes'")["sql"]
+check("files_old FK rewritten", '"files_old"' not in notes_sql and '"files"' in notes_sql)
+db.run("INSERT INTO notes(slug, title) VALUES ('carol-2', 'Carol 2')")
+check("notes insert works post-repair", db.one("SELECT COUNT(*) AS n FROM notes")["n"] == 2)
+identity.current_user.set("default")
+
+# --- uploads never silently replace an earlier upload ---
+from app.ingest.scanner import has_unindexed, tree_signature, unique_upload_name  # noqa: E402
+
+up = Path(tempfile.mkdtemp())
+(up / "notes.pdf").write_text("first")
+check("upload keeps an unused name", unique_upload_name(up, "other.pdf") == "other.pdf")
+check("upload suffixes a clashing name", unique_upload_name(up, "notes.pdf") == "notes-1.pdf")
+(up / "notes-1.pdf").write_text("second")
+check("upload suffixes again on another clash", unique_upload_name(up, "notes.pdf") == "notes-2.pdf")
+
+# --- one retag job per tag at a time ---
+db.grun(
+    "INSERT INTO jobs(id, user_slug, kind, status, payload_json) VALUES ('r1','default','retag','running',?)",
+    (json.dumps({"tag": "dupe"}),),
+)
+same = submit("retag", {"tag": "dupe"})
+check("second retag for the same tag joins the running one", same == "r1")
+other = submit("retag", {"tag": "else"})
+check("a different tag starts its own retag", other != "r1")
+db.grun("DELETE FROM jobs WHERE id IN ('r1', ?)", (other,))
+
+# --- search must keep 1-char terms (CJK queries need them) ---
+from app.retrieval import _fts  # noqa: E402
+
+_cjk_fid = db.one("SELECT id FROM files LIMIT 1")["id"]
+db.run("INSERT INTO chunks(file_id, seq, text) VALUES (?, 99, ?)", (_cjk_fid, "知识图谱 self evolving"))
+check("fts finds a 1-char CJK term", len(_fts("谱", 20)) == 1)
+
+# --- health must tell 'models not pulled yet' from 'broken' ---
+from app.ollama_client import _models_ready  # noqa: E402
+
+_cfgm = {"chat": "llama3.1:8b", "embed": "nomic-embed-text"}
+check("readiness detects a missing model", not _models_ready(["llama3.1:8b"], _cfgm))
+check("readiness accepts :latest names", _models_ready(["llama3.1:8b", "nomic-embed-text:latest"], _cfgm))
+
+# --- watcher idle check: tree signature + un-indexed files ---
+bdir = Path(_SRCS) / "books"
+sig0 = tree_signature(bdir)
+(bdir / "new.md").write_text("hello")
+check("tree signature sees a new file", sig0 != tree_signature(bdir))
+db.run(
+    "INSERT INTO files(folder_id, path, sha256, mtime, size, type, status)"
+    " VALUES (1,'pending.md','h',1,1,'.md','new')"
+)
+check("un-indexed files keep the scan loop honest", has_unindexed() is True)
+
+# --- changed source stales its drilled ideas ---
+from app.ingest.notes import stale_children  # noqa: E402
+
+_pfid = db.one("SELECT id FROM files LIMIT 1")["id"]
+db.run("INSERT INTO notes(slug, file_id, title, level) VALUES ('p-note', ?, 'P', 0)", (_pfid,))
+db.run(
+    "INSERT INTO notes(slug, file_id, parent_id, title, level)"
+    " VALUES ('c-note', ?, (SELECT id FROM notes WHERE slug='p-note'), 'C', 1)",
+    (_pfid,),
+)
+check("changed source stales its drilled ideas", stale_children(_pfid) == 1)
+check("idea is stale after the change", db.one("SELECT stale FROM notes WHERE slug='c-note'")["stale"] == 1)
+check("parent note stays current", db.one("SELECT stale FROM notes WHERE slug='p-note'")["stale"] == 0)
+
+# --- knowledge-graph registry: point an LLM at each brain by name ---
+import sqlite3 as _sq  # noqa: E402
+
+import app.brains as brains  # noqa: E402
+
+bd = Path(tempfile.mkdtemp())
+(bd / "users" / "default").mkdir(parents=True)
+_c = _sq.connect(bd / "users" / "default" / "brain.db")
+_c.executescript(
+    """
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, slug TEXT, file_id INTEGER, parent_id INTEGER,
+      level INTEGER DEFAULT 0, kind TEXT DEFAULT '', title TEXT, summary TEXT DEFAULT '',
+      body_md TEXT DEFAULT '', stale INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, meta_json TEXT, mtime REAL);
+    CREATE TABLE edges (id INTEGER PRIMARY KEY);
+    CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT, description TEXT);
+    """
+)
+_c.execute(
+    "INSERT INTO files(id, path, meta_json, mtime) VALUES (1,'p.pdf','{\"created\": \"D:20170606\"}', 1)"
+)
+_c.execute("INSERT INTO notes(slug, file_id, level, title) VALUES ('a', 1, 0, 'A')")
+_c.execute("INSERT INTO notes(slug, file_id, level, kind, title) VALUES ('a1', 1, 1, 'method', 'A m')")
+_c.execute("INSERT INTO tags(name) VALUES ('x')")
+_c.commit()
+_c.close()
+reg = Path(tempfile.mkdtemp()) / "brains.toml"
+reg.write_text(
+    "[brains.harness]\n"
+    f"data_dir = {json.dumps(str(bd))}\n"
+    'user = "default"\n'
+    'description = "harness project graph"\n'
+)
+brains.REGISTRY_PATH = reg
+_b = brains.registry()
+check("registry lists named brains", "harness" in _b and "second-brain" in _b)
+check("brain entry carries description", _b["harness"]["description"] == "harness project graph")
+check("resolve finds a brain", brains.resolve("harness")["user"] == "default")
+_miss = False
+try:
+    brains.resolve("nope")
+except KeyError:
+    _miss = True
+check("unknown brain raises with the options", _miss)
+_s = brains._stats(str(bd), "default")
+check("brain stats count documents and parts", _s["documents"] == 1 and _s["parts"] == 1 and _s["tags"] == 1)
+check("brain stats span the docs' real dates", _s["date_span"] == ["2017-06-06", "2017-06-06"])
+
+# --- usage-signal session keys + validation ---
+import app.adapt as adaptmod  # noqa: E402
+
+check(
+    "query session keys are normalized",
+    adaptmod.norm_query(" Graphene  Synthesis ") == "graphene synthesis",
+)
+_badkind = False
+try:
+    adaptmod.record("bogus", ["x"])
+except ValueError:
+    _badkind = True
+check("unknown signal kinds are rejected", _badkind)
+
+# --- timeline dates + graph layout setting ---
+from app.ingest.extractors import _norm_date, doc_date  # noqa: E402
+
+check("pdf D: date normalized", _norm_date("D:20170606123456+02'00'") == "2017-06-06")
+check("iso date normalized", _norm_date("2017-06-06 12:00:00") == "2017-06-06")
+check("junk date yields empty", _norm_date("sometime") == "")
+check(
+    "metadata date wins over mtime",
+    doc_date('{"created": "D:20170606"}', 1700000000.0, "2026-01-01 00:00:00") == "2017-06-06",
+)
+check("created_at fallback for date", doc_date("{}", 0, "2026-01-01 00:00:00") == "2026-01-01")
+config.patch({"graph_layout": "timeline"})
+check("timeline layout accepted", config.get()["graph_layout"] == "timeline")
+bad_layout = True
+try:
+    config.patch({"graph_layout": "spiral"})
+except ValueError:
+    bad_layout = False
+check("junk layout rejected", bad_layout is False)
+check("rejected layout not persisted", config.get()["graph_layout"] == "timeline")
+config.patch({"graph_layout": "force"})
+
+# --- breakdown parts carry their facet kind ---
+_p = parse_ideas('[{"title":"T","kind":"related-work","summary":"s"},{"title":"U","summary":"s"}]')
+check("part keeps its kind", _p[0]["kind"] == "related-work")
+check("part defaults to idea kind", _p[1]["kind"] == "idea")
+check(
+    "multi-facet kind collapses to the first",
+    parse_ideas('[{"title":"T","kind":"idea | claim | method","summary":"s"}]')[0]["kind"] == "idea",
+)
 
 print(f"\n{ok} checks passed")

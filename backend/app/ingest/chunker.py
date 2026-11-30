@@ -21,6 +21,8 @@ def chunk_pages(pages: list[tuple[int, str]], chunk_chars: int = 2000, overlap: 
 
 
 def chunk_text(text: str, chunk_chars: int = 2000, overlap: int = 200) -> list[dict]:
+    """Split one text into {heading_path, text, offset_start} chunks: heading sections stay whole
+    when they fit, otherwise fixed chunk_chars windows with overlap. Pure."""
     sections = _split_headings(text)
     out: list[dict] = []
     for heading, body in sections:

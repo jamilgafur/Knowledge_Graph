@@ -1,5 +1,5 @@
-# GPU acceleration for ollama (NVIDIA). Requires nvidia-container-toolkit.
-# Usage: docker compose -f compose.yml -f compose.gpu.yml up -d
+# GPU override for the in-stack ollama: `make up-gpu`.
+# Needs the NVIDIA Container Toolkit on the host. Everything else matches compose.yml.
 services:
   ollama:
     deploy:
@@ -7,5 +7,5 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              count: all
               capabilities: [gpu]

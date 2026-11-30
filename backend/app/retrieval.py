@@ -7,32 +7,47 @@ import json
 from . import db
 from .ollama_client import embed
 
+# classic RRF constant (Cormack et al.): damps rank gaps so one list's top hit does not
+# outweigh a hit both lists agree on
 RRF_K = 60
 
 
 async def search(
     query: str, tags: list[str] | None = None, ftype: str | None = None, limit: int = 20
 ) -> list[dict]:
+    """Ranked chunk hits: FTS5 and vector candidates fused with reciprocal rank fusion, then
+    hydrated with note slug, file path, page, a 280-char snippet and the fused score. tags/ftype
+    filter after fusion; [] when neither index matches (vectors optional)."""
     fts_ranked = _fts(query, limit * 3)
     vec_ranked = await _vec(query, limit * 3)
     scores: dict[int, float] = {}
     for rank, cid in enumerate(fts_ranked):
-        scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)
+        scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)  # rank+1: enumerate is 0-based, RRF ranks start at 1
     for rank, cid in enumerate(vec_ranked):
         scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)
     if not scores:
         return []
+    # keep 2x: _hydrate's status/tag/type filters drop rows, so the final trim happens after them
     top_ids = sorted(scores, key=scores.get, reverse=True)[: limit * 2]
-    rows = _hydrate(top_ids, tags, ftype)[:limit]
+    rows = _hydrate(top_ids, scores, tags, ftype)[:limit]
     return rows
 
 
 def _fts(query: str, limit: int) -> list[int]:
-    terms = " OR ".join(f'"{t}"' for t in query.split() if len(t) > 1)
+    words = [w.replace('"', "") for w in query.split()]  # a raw " breaks FTS5 syntax
+    terms = " OR ".join(f'"{t}"' for t in words if t)  # keep 1-char terms: CJK queries need them
     if not terms:
         return []
     rows = db.q("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?", (terms, limit))
-    return [r["rowid"] for r in rows]
+    ids = [r["rowid"] for r in rows]
+    if not ids:
+        # unicode61 tokenizes CJK runs as single words ('知识图谱'), so a substring query like
+        # '谱' can never match via FTS — fall back to a substring scan
+        ids = [
+            r[0]
+            for r in db.q("SELECT rowid FROM chunks WHERE text LIKE ? LIMIT ?", (f"%{query.strip()}%", limit))
+        ]
+    return ids
 
 
 async def _vec(query: str, limit: int) -> list[int]:
@@ -49,7 +64,9 @@ async def _vec(query: str, limit: int) -> list[int]:
     return [r["rowid"] for r in rows]
 
 
-def _hydrate(chunk_ids: list[int], tags: list[str] | None, ftype: str | None) -> list[dict]:
+def _hydrate(
+    chunk_ids: list[int], scores: dict[int, float], tags: list[str] | None, ftype: str | None
+) -> list[dict]:
     if not chunk_ids:
         return []
     marks = ",".join("?" * len(chunk_ids))
@@ -60,6 +77,7 @@ def _hydrate(chunk_ids: list[int], tags: list[str] | None, ftype: str | None) ->
         f" JOIN files f ON f.id=c.file_id"
         f" LEFT JOIN notes n ON n.file_id=c.file_id AND n.stale=0"
         f" WHERE c.id IN ({marks})"
+        f" AND f.status='indexed'"  # stale/failed sources must not surface as citations
     )
     if ftype:
         sql += " AND f.type=?"
@@ -72,4 +90,6 @@ def _hydrate(chunk_ids: list[int], tags: list[str] | None, ftype: str | None) ->
         params += tags
     order = {cid: i for i, cid in enumerate(chunk_ids)}
     rows = sorted(db.q(sql, params), key=lambda r: order.get(r["chunk_id"], 9999))
-    return [{**dict(r), "snippet": r["text"][:280], "score": 0} for r in rows]
+    return [
+        {**dict(r), "snippet": r["text"][:280], "score": round(scores.get(r["chunk_id"], 0), 5)} for r in rows
+    ]

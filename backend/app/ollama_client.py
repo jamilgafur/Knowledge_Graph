@@ -32,6 +32,11 @@ async def _post(url: str, payload: dict) -> dict:
         except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout) as e:
             last_err = e
             await asyncio.sleep(backoff * (attempt + 1))
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code < 500:
+                raise  # 4xx is the caller's bug; retrying won't help
+            last_err = e  # model reload under VRAM pressure: transient, retry like a connect error
+            await asyncio.sleep(backoff * (attempt + 1))
         except (RuntimeError, httpx.HTTPError):
             # async httpx needs a running loop on some paths; fall back to sync off-thread
             ret = await asyncio.to_thread(_sync_post, url, payload)
@@ -47,6 +52,8 @@ async def chat(
     temperature: float = 0.2,
     model: str | None = None,
 ) -> str:
+    """One non-streaming ollama completion, logged to llm_runs; returns just the response text
+    (tokens/latency go to the log). Transient connect/5xx errors retry with backoff before raising."""
     cfg = config.get()
     model = model or cfg["models"]["chat"]
     url = cfg["ollama_url"].rstrip("/") + "/api/generate"
@@ -75,6 +82,8 @@ async def chat(
 
 
 async def embed(texts: list[str], purpose: str = "embed", subject: str = "") -> list[list[float]]:
+    """Embed texts via ollama /api/embed. Degrades to [] instead of raising when the model is
+    down (callers fall back to FTS-only); the failure is logged as an embed_error llm_run."""
     cfg = config.get()
     model = cfg["models"]["embed"]
     url = cfg["ollama_url"].rstrip("/") + "/api/embed"
@@ -108,12 +117,22 @@ async def embed(texts: list[str], purpose: str = "embed", subject: str = "") -> 
     return resp.get("embeddings", [])
 
 
+def _models_ready(available: list[str], cfg_models: dict) -> bool:
+    """Are the configured models actually present? ('llama3.1:8b' matches 'llama3.1:8b' or
+    '...:latest' entries.) Lets /api/health say 'warmup pending' instead of looking broken."""
+    have = {m.split(":")[0] for m in available} | set(available)
+    return all(m in have or f"{m.split(':')[0]}:latest" in available for m in cfg_models.values())
+
+
 async def health() -> dict:
+    """{ok, ready, available_models} — ready=False with ok=True means the configured models are
+    not pulled yet (warmup pending), not that ollama is broken. Never raises; errors come back
+    in the dict."""
     cfg = config.get()
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             r = await client.get(cfg["ollama_url"].rstrip("/") + "/api/tags")
             models = [m["name"] for m in r.json().get("models", [])]
-        return {"ok": True, "available_models": models}
+        return {"ok": True, "ready": _models_ready(models, cfg["models"]), "available_models": models}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "ready": False, "error": str(e)}

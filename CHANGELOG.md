@@ -7,6 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Backup no longer silently drops data: it now includes the `uploads/` originals and a
+  `folders.json` registry snapshot — a restore used to lose every uploaded document and all
+  folder registrations.
+- Semantic edges now threshold real cosine similarity. sqlite-vec's KNN distance is L2, so the
+  old `1 - distance` math made `threshold_semantic_edge` behave like 0.97 and the graph
+  under-linked badly.
+- The boot-time read-only probe no longer warns about (and writes a sentinel into) the user's
+  `uploads/` folder, which is writable by design.
+- Re-ingesting a renamed note deletes its old vault markdown instead of orphaning it.
+- Organize no longer re-proposes files it already applied, and treats same-named files in
+  different folders as distinct.
+- `llm_runs` truncates stored prompts/responses — the DB (and every backup) grows with the
+  corpus no more.
+- Search results show the real fused relevance score instead of a constant `0.000`.
+- Hard refresh / direct link to any app page (`/graph`, `/notes/...`) no longer returns
+  `{"detail":"Not Found"}` — the static mount now falls back to `index.html` for non-API paths.
+- New-user prompt auto-normalizes input to a valid slug; duplicate slugs return a clean 400
+  instead of a 500; API error alerts now show the backend's reason.
+- Settings are validated by type and strings are TOML-escaped — a value with a quote or
+  backslash no longer bricks the instance.
+- Tagging a single note no longer fires a hidden corpus-wide retag job (~150 LLM calls).
+- Search/chat no longer 500 on queries containing double quotes.
+- A second scan is deduped to the running one (overlapping scans could tear the edge set).
+- Swipe accept/reject writes are one transaction — a crash mid-swipe keeps undo possible.
+- Transient Ollama 5xx (model reload) is retried instead of failing the ingest.
+- OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
+
+### Added
+- Sphinx documentation site (`docs/`): tutorial (papers → literature review), architecture,
+  self-evolution and measured efficiency notes, plus a generated API reference — `make docs`;
+  CI builds it warnings-as-errors and deploys it to GitHub Pages on main.
+- Self-evolution from usage: searches, note reads and chat/MCP citations leave signals that
+  forge `usage` edges between notes engaged with together (two shared events, 7-day decay),
+  which dissolve again when attention moves on. Surfaced in the domain map and graph.
+- Multi-graph MCP: register named brains in `/data/brains.toml` and point an LLM at each
+  (`python -m app.mcp_server --brain <name>`); `scripts/mcp_config.py` emits client config for
+  all of them. MCP resources (`brain://manifest|notes|domain`) plus tools `list_brains`,
+  `domain_overview`, `list_notes`.
+- Domain map: `GET /api/domain` / MCP `domain_overview` — documents with dates, facet
+  breakdown, key ideas and cross-document connections with quotes and pages; no LLM call.
+- Projects replace "users" as the product concept (same isolation: `/api/projects`,
+  `X-Brain-Project` header; legacy names still accepted).
+- Graph physics controls (repulsion, attraction, link distance, gravity, decay) and a
+  chronological timeline layout (`graph_layout` setting).
+- Automatic facet breakdown on ingest for substantial documents (idea / method / metric /
+  result / related-work / claim / question), stored as labelled parts with `kind`.
+- CI/CD: tests + ruff (with a docstring gate) + frontend build + docs + image smoke on every
+  push, dependency audits, Pages docs deploy, and release automation on tags.
+- File upload: `POST /api/files/upload` (multipart) saves into a per-user `uploads/` folder
+  and ingests the file like a scanned one — source mounts stay read-only. Upload button with
+  per-file progress on the Files page.
+- Multiple users: user switcher in the sidebar (`X-Brain-User` header on the API — identity
+  tagging, not auth); each user gets an independent brain under `/data/users/<slug>/`
+  (own database, vault, settings, organized tree, audit trail).
+- Multiple folders per user: one read-only sources-root mount (`/sources`), folders declared
+  as subdirectories from Settings or `POST /api/folders`; per-folder scans and `last_scan_at`.
+- `.brainignore` files (gitignore-lite) to exclude paths from a folder scan.
+- Duplicate detection: `GET /api/files/duplicates` groups identical files (sha256) across folders.
+- One-click backup: `GET /api/backup` streams a consistent tar.gz of the active user's brain.
+- User/folder management endpoints (`/api/users`, `/api/folders`); MCP serves one user via
+  `BRAIN_USER` env.
+
+### Changed
+- Resource-efficiency pass (bench-backed, see `docs/performance.rst`): SQLite `mmap 256MB` +
+  `temp_store=MEMORY` (~27% faster hot graph queries than defaults), route-level frontend
+  code splitting (426KB → 186KB initial bundle; the 210KB force-graph lib loads only on the
+  Graph page), container image 871MB → 794MB via `pip --no-compile`, and bounded pair
+  expansion in the usage loop. `scripts/bench_sqlite.py` reproduces the numbers.
+- Documentation is now a gate: every public symbol carries a docstring (ruff `D1` enforced in
+  CI), and `make verify` includes the Sphinx build (warnings are errors).
+- Security dependency bumps: `pillow` 13, `fastapi` 0.162 / `starlette` 1.10 (clears every
+  pip-audit finding), `react-router-dom` 7 and `vite` 8 (clears npm audit). CI dependency
+  audits are now blocking.
+- The container runs as a non-root user (uid 1001). **Upgrading an existing install:** if the
+  app stops with a permission error on `/data`, run
+  `docker compose run --rm --user root brain chown -R 1001:1001 /data` once. Fresh installs
+  (including fresh named volumes) need nothing.
+- Dockerfile base images are pinned by digest; the frontend build stage uses `npm ci`
+  (lockfile-locked) like CI.
+- Upload/reindex jobs are no longer swallowed by a running scan — each gets its own job and
+  ingest runs serialize (edge rebuilds could previously interleave).
+- First boot migrates a pre-existing `/data/db/brain.db` + `/data/vault` into `users/default/`
+  and carries job history into a new global jobs table; existing installs keep working with
+  zero config (the legacy `BRAIN_SOURCE_DIR` mount becomes the `default` folder).
+- `compose.yml` mounts `${SOURCES_ROOT:-${SOURCE_DIR:-./papers}}:/sources:ro`; `SOURCE_DIR`
+  still honored as a fallback.
+- Files are keyed `(folder_id, path)` — the same filename can live in two folders.
+- Settings are per user (per-user `config.toml` over the shared `/data/config.toml`).
+
 ## [0.1.0] - 2026-11-07
 
 First public release.

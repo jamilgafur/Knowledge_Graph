@@ -20,6 +20,8 @@ Answer with ONLY: YES <one-line rationale>  or  NO <one-line rationale>"""
 
 
 def create_tag(name: str, description: str, actor: str = "user") -> tuple[str, str | None]:
+    """Create the tag if it is new (idempotent) and either way queue a corpus-wide retag job that
+    re-judges the tag against every note. Returns the cleaned name + the job id."""
     name = _clean(name)
     existing = db.one("SELECT name FROM tags WHERE name=?", (name,))
     if not existing:
@@ -30,18 +32,29 @@ def create_tag(name: str, description: str, actor: str = "user") -> tuple[str, s
 
 
 def update_tag(name: str, description: str) -> tuple[str, str | None]:
+    """Replace the tag's description and queue a retag so the new meaning is re-evaluated across
+    the corpus. Returns name + the job id. (The tag must exist; callers 404 first.)"""
     db.run("UPDATE tags SET description=? WHERE name=?", (description, name))
     audit("user", "tag_update", name, {"description": description})
     return name, submit("retag", {"tag": name})
 
 
 def delete_tag(name: str) -> None:
+    """Delete the tag; its note links go with it (note_tags cascades on tag delete)."""
     db.run("DELETE FROM tags WHERE name=?", (name,))
     audit("user", "tag_delete", name)
 
 
 def add_note_tag(note_slug: str, tag_name: str) -> str:
-    name, _ = create_tag(_clean(tag_name), "", actor="user")
+    """Link a tag to one note immediately (confidence 1.0, actor 'user'); unknown tags are
+    created inline WITHOUT the corpus-wide retag job create_tag() would fire. Returns the
+    cleaned tag name. (The note must exist; callers 404 first.)"""
+    # ensure-tag inline: create_tag() submits a corpus-wide retag job (~150 LLM calls),
+    # which belongs to the Tags page, not to tagging one note
+    name = _clean(tag_name)
+    if not db.one("SELECT name FROM tags WHERE name=?", (name,)):
+        db.run("INSERT INTO tags(name, description, created_by) VALUES (?, '', 'user')", (name,))
+        audit("user", "tag_create", name)
     note = db.one("SELECT id FROM notes WHERE slug=?", (note_slug,))
     db.run(
         "INSERT OR REPLACE INTO note_tags(note_id, tag_id, confidence, rationale, actor, pending)"
@@ -53,6 +66,7 @@ def add_note_tag(note_slug: str, tag_name: str) -> str:
 
 
 def remove_note_tag(note_slug: str, tag_name: str) -> None:
+    """Unlink a tag from one note (no-op when absent); the tag itself stays in the catalog."""
     db.run(
         "DELETE FROM note_tags WHERE note_id=(SELECT id FROM notes WHERE slug=?)"
         " AND tag_id=(SELECT id FROM tags WHERE name=?)",
@@ -80,6 +94,8 @@ async def propose_tags(note_id: int, suggested: list[str]) -> None:
 
 
 def resolve_proposal(note_slug: str, tag_name: str, accept: bool) -> None:
+    """Accept marks the link confirmed (pending=0, actor='user'); reject deletes the row, but
+    only while it is still pending — confirmed links survive a reject."""
     if accept:
         db.run(
             "UPDATE note_tags SET pending=0, actor='user' WHERE note_id=(SELECT id FROM notes WHERE slug=?)"

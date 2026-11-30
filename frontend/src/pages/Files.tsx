@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, FileEntry, fmtSize } from '../api';
+import { api, FileEntry, fmtSize, Folder, uploadFile } from '../api';
 import JobProgress from '../components/JobProgress';
 
 interface TNode { name: string; kids: Map<string, TNode>; file?: FileEntry }
 
-function buildTree(files: FileEntry[]): TNode {
+function buildTree(files: FileEntry[], multi: boolean): TNode {
   const root: TNode = { name: '', kids: new Map() };
   for (const f of files) {
-    const parts = f.path.split('/').filter(Boolean);
+    // same relpath in two folders must stay distinct — prefix the folder name
+    const parts = multi
+      ? [f.folder, ...f.path.split('/').filter(Boolean)]
+      : f.path.split('/').filter(Boolean);
     let cur = root;
     parts.forEach((p, i) => {
       if (!cur.kids.has(p)) cur.kids.set(p, { name: p, kids: new Map() });
@@ -38,18 +41,21 @@ function Node({ node, path, depth, collapsed, toggle, onReindex, jobs }: {
                   <span className="fname">
                     {k.file.note_slug ? <Link to={`/notes/${k.file.note_slug}`}>{k.name}</Link> : k.name}
                   </span>
+                  <span className="dim small">{k.file.folder}</span>
                   <span className="dim small">{k.file.type}</span>
                   <span className="dim small num">{fmtSize(k.file.size)}</span>
                   <span className={`badge st-${k.file.status}`}>{k.file.status}</span>
                   <span className="dim small mono" title={k.file.sha256}>{k.file.sha256.slice(0, 8)}</span>
-                  <button className="btn" onClick={() => onReindex(k.file!)} disabled={!!jobs[k.file!.path]}>reindex</button>
+                  <button className="btn" onClick={() => onReindex(k.file!)} disabled={!!jobs[`${k.file!.folder_id}:${k.file!.path}`]}>reindex</button>
                 </>
               ) : (
                 <span className="fname dir" onClick={() => toggle(p)}>{isCollapsed ? '▸' : '▾'} {k.name}</span>
               )}
             </div>
-            {k.file && jobs[k.file.path] && (
-              <div className="frow" style={{ paddingLeft: depth * 16 + 16 }}><JobProgress jobId={jobs[k.file.path]} /></div>
+            {k.file && jobs[`${k.file.folder_id}:${k.file.path}`] && (
+              <div className="frow" style={{ paddingLeft: depth * 16 + 16 }}>
+                <JobProgress jobId={jobs[`${k.file.folder_id}:${k.file.path}`]} />
+              </div>
             )}
             {!k.file && !isCollapsed && (
               <Node node={k} path={p} depth={depth + 1} collapsed={collapsed} toggle={toggle} onReindex={onReindex} jobs={jobs} />
@@ -63,25 +69,55 @@ function Node({ node, path, depth, collapsed, toggle, onReindex, jobs }: {
 
 export default function Files() {
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [folder, setFolder] = useState('');
+  const [dups, setDups] = useState<Set<string>>(new Set());
+  const [showDups, setShowDups] = useState(false);
   const [err, setErr] = useState('');
   const [scanJob, setScanJob] = useState('');
   const [jobs, setJobs] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [uploads, setUploads] = useState<Record<string, string>>({});
 
   const load = useCallback(() => {
-    api.get<FileEntry[]>('/files').then(setFiles).catch((e) => setErr(String(e)));
-  }, []);
+    api.get<FileEntry[]>(`/files${folder ? `?folder_id=${folder}` : ''}`).then(setFiles).catch((e) => setErr(String(e)));
+    api.get<{ sha256: string }[]>('/files/duplicates')
+      .then((g) => setDups(new Set(g.map((d) => d.sha256))))
+      .catch(() => {});
+  }, [folder]);
   useEffect(load, [load]);
+  useEffect(() => { api.get<Folder[]>('/folders').then(setFolders).catch(() => {}); }, []);
 
-  const tree = useMemo(() => buildTree(files), [files]);
+  const shown = useMemo(
+    () => (showDups ? files.filter((f) => dups.has(f.sha256)) : files),
+    [files, dups, showDups],
+  );
+  const tree = useMemo(
+    () => buildTree(shown, new Set(shown.map((f) => f.folder)).size > 1),
+    [shown],
+  );
 
   const scan = async () => {
     const r = await api.post<{ job_id: string }>('/scan').catch((e) => { setErr(String(e)); return null; });
     if (r) setScanJob(r.job_id);
   };
   const reindex = async (f: FileEntry) => {
-    const r = await api.post<{ job_id: string }>('/files/reindex', { path: f.path }).catch((e) => { setErr(String(e)); return null; });
-    if (r) setJobs((j) => ({ ...j, [f.path]: r.job_id }));
+    const r = await api.post<{ job_id: string }>('/files/reindex', { path: f.path, folder_id: f.folder_id })
+      .catch((e) => { setErr(String(e)); return null; });
+    if (r) setJobs((j) => ({ ...j, [`${f.folder_id}:${f.path}`]: r.job_id }));
+  };
+  const upload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    for (const f of picked) {
+      try {
+        const r = await uploadFile(f);
+        setUploads((u) => ({ ...u, [f.name]: r.job_id }));
+      } catch (ex) {
+        setErr(String(ex));
+      }
+    }
+    load();
   };
   const toggle = (p: string) =>
     setCollapsed((c) => { const n = new Set(c); if (n.has(p)) n.delete(p); else n.add(p); return n; });
@@ -90,14 +126,33 @@ export default function Files() {
     <div className="page">
       <div className="bar-row">
         <h1>Files</h1>
-        <span className="dim">{files.length}</span>
-        <button className="btn primary" onClick={scan} disabled={!!scanJob}>scan folder</button>
+        <span className="dim">{shown.length}</span>
+        <select value={folder} onChange={(e) => setFolder(e.target.value)}>
+          <option value="">all folders</option>
+          {folders.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+        </select>
+        {dups.size > 0 && (
+          <button className={`btn ${showDups ? 'primary' : ''}`} onClick={() => setShowDups((v) => !v)}>
+            {dups.size} duplicate{dups.size > 1 ? 's' : ''}
+          </button>
+        )}
+        <button className="btn primary" onClick={scan} disabled={!!scanJob}>scan</button>
+        <label className="btn">
+          upload
+          <input type="file" multiple hidden onChange={upload} />
+        </label>
         {err && <span className="err">{err}</span>}
       </div>
       {scanJob && <JobProgress jobId={scanJob} onDone={() => { setScanJob(''); load(); }} />}
+      {Object.entries(uploads).map(([name, jobId]) => (
+        <JobProgress key={jobId} jobId={jobId} onDone={() => {
+          setUploads((u) => { const n = { ...u }; delete n[name]; return n; });
+          load();
+        }} />
+      ))}
       <div className="filetree">
-        {!!files.length && <Node node={tree} path="" depth={0} collapsed={collapsed} toggle={toggle} onReindex={reindex} jobs={jobs} />}
-        {!files.length && <p className="dim">No files reported yet — run a scan.</p>}
+        {!!shown.length && <Node node={tree} path="" depth={0} collapsed={collapsed} toggle={toggle} onReindex={reindex} jobs={jobs} />}
+        {!shown.length && <p className="dim">No files reported yet — run a scan.</p>}
       </div>
     </div>
   );

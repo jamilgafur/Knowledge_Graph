@@ -1,7 +1,9 @@
-"""Config: TOML file + in-memory singleton. Source dir is read-only by contract."""
+"""Config: per-user TOML (/data/users/<slug>/config.toml) over a shared global file
+(/data/config.toml) over DEFAULTS. Source folders are read-only by contract."""
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import tomllib
@@ -9,12 +11,15 @@ from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("BRAIN_DATA_DIR", "/data"))
 SOURCE_DIR = Path(os.environ.get("BRAIN_SOURCE_DIR", "/data/source"))
-CONFIG_PATH = DATA_DIR / "config.toml"
+GLOBAL_CONFIG_PATH = DATA_DIR / "config.toml"
 
 DEFAULTS = {
     "models": {"chat": "llama3.1:8b", "embed": "nomic-embed-text"},
     "ollama_url": os.environ.get("OLLAMA_URL", "http://ollama:11434"),
     "threshold_semantic_edge": 0.75,
+    # passage-level similarity runs lower than title/summary similarity for the same
+    # relatedness, so cross-document links get their own (lower) bar
+    "threshold_xdoc_edge": 0.65,
     "semantic_top_k": 5,
     "retag_shortlist": 150,
     "scan_interval_sec": 60,
@@ -23,52 +28,86 @@ DEFAULTS = {
     "chat_top_k": 8,
     # frame budget: max files ingested per scan pass; remainder retried on the next scan
     "scan_batch_limit": 50,
+    # graph arrangement: "force" (default physics) or "timeline" (chronological, left = older)
+    "graph_layout": "force",
 }
 
+# enum settings: value must be one of the set
+_CHOICES = {"graph_layout": {"force", "timeline"}}
+
 _lock = threading.Lock()
-_cfg: dict | None = None
+_cfg: dict[str, dict] = {}  # per user slug
+
+
+def config_path() -> Path:
+    """The current user's config.toml (their private overrides file, not the shared global one)."""
+    from . import identity  # lazy: identity imports config at module level
+
+    return identity.user_dir() / "config.toml"
+
+
+def _read(path: Path) -> dict:
+    return tomllib.loads(path.read_text()) if path.exists() else {}
 
 
 def load() -> dict:
-    global _cfg
+    """Load DEFAULTS <- global file <- per-user file, cached per user."""
     with _lock:
+        slug = _slug()
         cfg = {**DEFAULTS}
-        if CONFIG_PATH.exists():
-            cfg.update(tomllib.loads(CONFIG_PATH.read_text()))
+        cfg.update(_read(GLOBAL_CONFIG_PATH))
+        up = config_path()
+        if up != GLOBAL_CONFIG_PATH:
+            cfg.update(_read(up))
         cfg["models"] = {**DEFAULTS["models"], **cfg.get("models", {})}
-        _cfg = cfg
-        return _cfg
+        _cfg[slug] = cfg
+        return cfg
+
+
+def _slug() -> str:
+    from . import identity
+
+    return identity.current_user.get()
 
 
 def get() -> dict:
-    return _cfg or load()
+    """The current user's merged config from the per-user cache; falls back to load() on the
+    first access (or for a user never seen since the last load)."""
+    slug = _slug()
+    return _cfg.get(slug) or load()
 
 
 def patch(updates: dict) -> dict:
-    """Merge updates, persist to TOML, return full config."""
+    """Merge updates, persist to the current user's TOML, return full config."""
     cfg = get()
     for k, v in updates.items():
         if k not in DEFAULTS:
             raise ValueError(f"unknown setting: {k}")
+        if k in _CHOICES and v not in _CHOICES[k]:
+            raise ValueError(f"{k} must be one of {sorted(_CHOICES[k])}, got {v!r}")
         if isinstance(v, dict) and isinstance(cfg.get(k), dict):
             cfg[k].update(v)
+        elif isinstance(DEFAULTS[k], float) and isinstance(v, (int, float)):
+            cfg[k] = v
+        elif not isinstance(v, type(DEFAULTS[k])):
+            raise ValueError(f"{k} must be {type(DEFAULTS[k]).__name__}, got {type(v).__name__}")
         else:
             cfg[k] = v
-    _write_toml(cfg)
+    _write_toml(config_path(), cfg)
     return load()
 
 
-def _write_toml(cfg: dict) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+def _write_toml(path: Path, cfg: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     scalars = {k: v for k, v in cfg.items() if not isinstance(v, dict)}
     tables = {k: v for k, v in cfg.items() if isinstance(v, dict)}
     lines = []
     for k, v in scalars.items():
-        lines.append(f'{k} = "{v}"' if isinstance(v, str) else f"{k} = {v}")
+        lines.append(f"{k} = {json.dumps(v) if isinstance(v, str) else v}")
     for k, v in tables.items():
         lines.append(f"[{k}]")
-        lines += [f'{sk} = "{sv}"' for sk, sv in v.items()]
-    CONFIG_PATH.write_text("\n".join(lines) + "\n")
+        lines += [f"{sk} = {json.dumps(sv)}" for sk, sv in v.items()]
+    path.write_text("\n".join(lines) + "\n")
 
 
 def public_settings() -> dict:
@@ -80,4 +119,5 @@ def public_settings() -> dict:
         "retag_shortlist": c["retag_shortlist"],
         "scan_interval_sec": c["scan_interval_sec"],
         "scan_batch_limit": c["scan_batch_limit"],
+        "graph_layout": c["graph_layout"],
     }

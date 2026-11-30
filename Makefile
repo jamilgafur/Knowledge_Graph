@@ -32,8 +32,13 @@ fe-build:  ## frontend typecheck + production build
 	docker run --rm -v "$$PWD/frontend:/fe" -w /fe $(FEIMAGE) sh -c \
 	  "npm ci >/dev/null 2>&1 && npx tsc --noEmit && npm run build"
 
-verify:    ## all offline gates (test + lint + fe-build)
-	$(MAKE) test && $(MAKE) lint && $(MAKE) fe-build
+docs:      ## sphinx docs -> docs/_build/html
+	docker run --rm -v "$$PWD:/repo" -w /repo/docs $(PYIMAGE) sh -c \
+	  "pip install -q -r requirements.txt >/dev/null 2>&1 \
+	   && python -m sphinx -W --keep-going -b html . _build/html"
+
+verify:    ## all offline gates (test + lint + fe-build + docs)
+	$(MAKE) test && $(MAKE) lint && $(MAKE) fe-build && $(MAKE) docs
 
 e2e:       ## live gates against a running stack
 	./scripts/verify_e2e.sh
@@ -44,4 +49,4 @@ logs:
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?##' Makefile | awk -F':.*?##' '{printf "  make %-10s %s\n", $$1, $$2}'
 
-.PHONY: up up-gpu down models scan test lint fe-build verify e2e logs help
+.PHONY: up up-gpu down models scan test lint fe-build docs verify e2e logs help

@@ -2,7 +2,8 @@ PRAGMA journal_mode = WAL;
 
 CREATE TABLE IF NOT EXISTS files (
   id INTEGER PRIMARY KEY,
-  path TEXT UNIQUE NOT NULL,
+  folder_id INTEGER NOT NULL DEFAULT 1,  -- folders live in global.db (no cross-DB FK)
+  path TEXT NOT NULL,
   sha256 TEXT NOT NULL,
   mtime REAL NOT NULL,
   size INTEGER NOT NULL,
@@ -12,7 +13,8 @@ CREATE TABLE IF NOT EXISTS files (
   status TEXT NOT NULL DEFAULT 'new',  -- new | indexed | changed | stale | error
   error TEXT,
   added_at TEXT DEFAULT (datetime('now')),
-  indexed_at TEXT
+  indexed_at TEXT,
+  UNIQUE(folder_id, path)
 );
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -21,6 +23,7 @@ CREATE TABLE IF NOT EXISTS notes (
   file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
   parent_id INTEGER REFERENCES notes(id) ON DELETE CASCADE,  -- drill-down hierarchy
   level INTEGER DEFAULT 0,                                   -- 0 = file note, 1 = drilled idea
+  kind TEXT DEFAULT '',                                      -- drill facet: idea|claim|method|metric|result|related-work|question
   title TEXT NOT NULL,
   summary TEXT DEFAULT '',
   body_md TEXT DEFAULT '',
@@ -78,18 +81,6 @@ CREATE TABLE IF NOT EXISTS edges (
   PRIMARY KEY (src_note, dst_note, kind)
 );
 
-CREATE TABLE IF NOT EXISTS jobs (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,                  -- scan | ingest | retag | reindex | organize
-  payload_json TEXT DEFAULT '{}',
-  status TEXT DEFAULT 'queued',        -- queued | running | done | error | cancelled
-  progress REAL DEFAULT 0,
-  message TEXT DEFAULT '',
-  error TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  finished_at TEXT
-);
-
 CREATE TABLE IF NOT EXISTS llm_runs (
   id INTEGER PRIMARY KEY,
   ts TEXT DEFAULT (datetime('now')),
@@ -139,11 +130,26 @@ CREATE TABLE IF NOT EXISTS file_organization (
   id INTEGER PRIMARY KEY,
   ts TEXT DEFAULT (datetime('now')),
   action TEXT NOT NULL,                -- propose | apply
+  folder_id INTEGER NOT NULL DEFAULT 1, -- folders live in global.db (no cross-DB FK)
   src_path TEXT NOT NULL,
   dst_path TEXT NOT NULL,
   rationale TEXT DEFAULT '',
   status TEXT DEFAULT 'proposed'       -- proposed | applied | rejected
 );
+
+-- usage signals: engagement events (views, searches, citations) that adapt.py turns
+-- into usage edges; timestamps are ISO UTC strings written by app.adapt.record()
+CREATE TABLE IF NOT EXISTS signals (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,               -- view | search_hit | cite
+  note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  query TEXT DEFAULT '',            -- search query that surfaced the note, if any
+  session TEXT DEFAULT '',          -- shared context: normalized query or chat session id
+  event TEXT DEFAULT '',            -- per-record() token: one call = one co-engagement event
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(created_at);
+CREATE INDEX IF NOT EXISTS idx_signals_note ON signals(note_id);
 
 -- vector stores (sqlite-vec); dim 768 = nomic-embed-text
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding float[768]);
