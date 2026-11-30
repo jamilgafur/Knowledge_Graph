@@ -29,6 +29,7 @@ async def ask(message: str, session_id: str | None = None) -> dict:
         f"[{i + 1}] (note: {h['note_slug'] or h['title']}, file: {h['path']}, page {h['page']})\n{h['text']}"
         for i, h in enumerate(hits)
     )
+    # newest 6 messages only (prompt budget), flipped back into chronological order
     history = db.q(
         "SELECT role, content FROM chat_messages WHERE session_id=? ORDER BY id DESC LIMIT 6", (sid,)
     )

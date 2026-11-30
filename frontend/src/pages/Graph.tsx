@@ -31,6 +31,7 @@ type GL = { kind?: string; weight?: number; n?: number; dim?: boolean };
 const idStr = (v: unknown): string =>
   typeof v === 'string' ? v : String((v as { id?: string | number } | null)?.id ?? '');
 
+// radius grows with degree but saturates at 12 so a hub cannot take over the canvas
 const radiusOf = (n: GN) => n.cr ?? 2.5 + Math.min(n.degree ?? 0, 12) * 0.7;
 
 function paintNode(node: GN, ctx: CanvasRenderingContext2D, scale: number) {
@@ -46,7 +47,7 @@ function paintNode(node: GN, ctx: CanvasRenderingContext2D, scale: number) {
     ctx.beginPath();
     ctx.arc(x, y, r + 2, 0, 2 * Math.PI);
     ctx.strokeStyle = 'rgba(200,207,220,0.35)';
-    ctx.lineWidth = 1 / scale;
+    ctx.lineWidth = 1 / scale; // the canvas transform scales strokes: 1/scale keeps the ring 1px on screen through zoom
     ctx.stroke();
   }
   const fs = Math.max((node.cluster ? 11 : 9) / scale, 2.2);
@@ -97,13 +98,14 @@ function timelinePositions(nodes: VNode[]) {
   const ts = dated.map((n) => day(n.date));
   const t0 = ts.length ? Math.min(...ts) : 0;
   const t1 = ts.length ? Math.max(...ts) : 0;
-  const span = Math.max(t1 - t0, 1);
+  const span = Math.max(t1 - t0, 1); // floor: a one-date corpus would otherwise divide by zero
   const slots = new Map<number, number>();
   for (const n of dated) {
     const x = -350 + ((day(n.date) - t0) / span) * 700;
-    const k = Math.round(x / 14);
+    const k = Math.round(x / 14); // quantize into 14px columns: near-equal dates share a stacking column
     const i = slots.get(k) ?? 0;
     slots.set(k, i + 1);
+    // (i - 1.5) centers a typical 4-deep stack on its band instead of hanging below it
     const y = (n.level === 0 ? -60 : 60) + (i - 1.5) * 18;
     n.x = n.fx = x;
     n.y = n.fy = y;
@@ -111,8 +113,8 @@ function timelinePositions(nodes: VNode[]) {
   let und = 0;
   for (const n of nodes) {
     if (!isNaN(day(n.date))) continue;
-    n.x = n.fx = 430;
-    n.y = n.fy = -70 + (und % 9) * 18;
+    n.x = n.fx = 430; // clears the ±350 date band: undated never collide with dated nodes
+    n.y = n.fy = -70 + (und % 9) * 18; // y wraps every 9 rows: caps the stack height instead of running off canvas
     und++;
   }
 }
@@ -188,7 +190,7 @@ export default function Graph() {
         const a = viewId.get(idStr(l.source));
         const b = viewId.get(idStr(l.target));
         if (!a || !b || a === b) continue;
-        const k = a < b ? `${a}|${b}` : `${b}|${a}`;
+        const k = a < b ? `${a}|${b}` : `${b}|${a}`; // sorted pair key: A→B and B→A land on one cluster edge
         const cur = agg.get(k);
         if (cur) { cur.weight += l.weight; cur.n = (cur.n ?? 1) + 1; }
         else agg.set(k, { source: a, target: b, kind: 'cluster', weight: l.weight, n: 1 });
@@ -244,6 +246,7 @@ export default function Graph() {
     localStorage.setItem(PHYS_KEY, JSON.stringify(phys));
     const g = fg.current;
     if (!g) return;
+    // degrees from the RENDERED links: cluster aggregation changes the counts d3 would see
     const deg = new Map<string, number>();
     for (const l of view.links) {
       const a = idStr(l.source);
@@ -254,11 +257,12 @@ export default function Graph() {
     g.d3Force('charge')?.strength(-phys.repulsion);
     g.d3Force('link')
       ?.distance(phys.linkDistance)
+      // attraction/min(degree) is d3's default link strength (1/degree), scaled by the slider
       .strength((l: { source: unknown; target: unknown }) =>
         phys.attraction / Math.min(deg.get(idStr(l.source)) ?? 1, deg.get(idStr(l.target)) ?? 1));
     g.d3Force('center', gravityForce(phys.gravity));
     g.d3VelocityDecay(phys.decay);
-    g.d3ReheatSimulation();
+    g.d3ReheatSimulation(); // slider changes are felt now, not at the next data change
   }, [view, phys]);
 
   const members = useMemo(

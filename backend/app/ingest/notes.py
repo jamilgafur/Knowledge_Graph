@@ -78,6 +78,7 @@ async def synthesize_note(file_row, text: str, known_titles: list[str]) -> dict:
     content = (
         text
         if len(text) <= MAX_INPUT_CHARS
+        # head 2/3 + tail 1/3: the opening states the claims, the ending holds conclusions
         else (
             text[: MAX_INPUT_CHARS * 2 // 3]
             + "\n\n[...middle truncated...]\n\n"

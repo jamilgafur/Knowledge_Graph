@@ -433,6 +433,7 @@ def reindex(body: ReindexBody):
             "SELECT id, folder_id FROM files WHERE folder_id=? AND path=?", (body.folder_id, body.path)
         )
     else:
+        # same relpath in several folders: first row wins — folder_id is the disambiguator
         row = db.one("SELECT id, folder_id FROM files WHERE path=? LIMIT 1", (body.path,))
     if not row:
         raise HTTPException(404, "unknown file path")
@@ -454,7 +455,7 @@ def list_notes():
         " FROM notes n LEFT JOIN notes p ON p.id=n.parent_id"
         " WHERE n.stale=0 ORDER BY n.level, n.created_at DESC"
     )
-    return [{**dict(r), "tags": json.loads(r["tags"])} for r in rows]  # noqa: E501
+    return [{**dict(r), "tags": json.loads(r["tags"])} for r in rows]
 
 
 @api.post("/notes/drill")
@@ -590,6 +591,8 @@ def graph(tag: Optional[str] = None):
     )
     degrees: dict[int, int] = {}
     links = []
+    # degree counts only edges whose both ends survived the tag filter, so it matches
+    # the graph the client actually renders
     for e in edges:
         if e["src_note"] in ids and e["dst_note"] in ids:
             links.append({"source": e["src"], "target": e["dst"], "kind": e["kind"], "weight": e["weight"]})
