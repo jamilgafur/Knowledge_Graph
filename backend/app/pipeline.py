@@ -24,6 +24,36 @@ def _batched(items: list, size: int):
         yield items[i : i + size]
 
 
+def chunk_embed_text(path: str, heading_path: str, text: str) -> str:
+    """What a chunk embedding sees: the passage plus where it lives (ragbox 'File:' header
+    trick) — location context pulls name/section queries toward the right passages."""
+    head = "\n".join(x for x in (path, heading_path) if x)
+    return f"{head}\n\n{text}" if head else text
+
+
+def _sig() -> str:
+    """The embedding space stored vectors belong to: model + document prefix. The query
+    prefix is excluded — it never touches a stored vector."""
+    cfg = config.get()
+    return json.dumps({"model": cfg["models"]["embed"], "document_prefix": cfg["embed_document_prefix"]})
+
+
+def _write_sig() -> None:
+    db.run("INSERT OR REPLACE INTO embedding_meta(key, value) VALUES ('sig', ?)", (_sig(),))
+
+
+def reembed_needed() -> bool:
+    """True when stored vectors were made in a different embedding space than the config asks
+    for now (model or document prefix changed) and there is anything to re-embed. The watcher
+    queues a reembed job on this, so a config change heals itself with no user action."""
+    if not db.vec_enabled():
+        return False
+    stored = db.one("SELECT value FROM embedding_meta WHERE key='sig'")
+    if stored and stored["value"] == _sig():
+        return False
+    return bool(db.one("SELECT 1 AS x FROM chunks LIMIT 1") or db.one("SELECT 1 AS x FROM notes LIMIT 1"))
+
+
 def _folders_to_scan(folder_id: int | None) -> tuple[list[dict], list[dict]]:
     """Folders eligible for a scan: owned by the user, matching folder_id, and with a
     root that exists right now. A missing root (unmounted drive, renamed dir) is skipped —
@@ -155,7 +185,8 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
     # 3. embed chunks (bounded batches; a failed embedding must fail the file, not hide it)
     if db.vec_enabled() and chunk_ids:
         vecs: list = []
-        for batch in _batched([c["text"] for c in chunks], EMBED_BATCH):
+        inputs = [chunk_embed_text(rel, c["heading_path"] or "", c["text"]) for c in chunks]
+        for batch in _batched(inputs, EMBED_BATCH):
             got = await embed(batch, subject=rel)
             if len(got) != len(batch):
                 raise RuntimeError("embedding failed or short (model down?) — left un-indexed for retry")
@@ -165,6 +196,7 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
                 "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
                 [(cid, json.dumps(v)) for cid, v in zip(chunk_ids, vecs)],
             )
+        _write_sig()  # these vectors pin the index to the current embedding space
     # 4. note synthesis
     known_titles = [r["title"] for r in db.q("SELECT title FROM notes WHERE stale=0")]
     synth = await notes.synthesize_note(
@@ -194,6 +226,50 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
     audit("system", "ingest", rel, {"note": slug, "chunks": len(chunks), "folder": folder["name"]})
 
 
+async def reembed_all(job: Job) -> None:
+    """Recompute every stored embedding from its source text (embeddings only, no LLM calls):
+    the model or task prefixes changed, and one index must never mix two embedding spaces.
+    Chunk texts go through the same chunk_embed_text() as ingest, notes as title+summary."""
+    if not db.vec_enabled():
+        return
+    chunk_rows = db.q(
+        "SELECT c.id, c.text, c.heading_path, f.path FROM chunks c JOIN files f ON f.id=c.file_id"
+    )
+    note_rows = db.q("SELECT id, title, summary FROM notes WHERE stale=0")
+    work = [
+        (
+            "vec_chunks",
+            [(r["id"], chunk_embed_text(r["path"], r["heading_path"] or "", r["text"])) for r in chunk_rows],
+        ),
+        ("vec_notes", [(r["id"], f"{r['title']}\n{r['summary'] or ''}") for r in note_rows]),
+    ]
+    total = sum(len(p) for _, p in work)
+    if not total:
+        _write_sig()
+        return
+    with db.conn() as c:  # clear first: a partial run must not leave a mixed index behind
+        c.execute("DELETE FROM vec_chunks")
+        c.execute("DELETE FROM vec_notes")
+    done = 0
+    for table, pairs in work:
+        for batch in _batched(pairs, EMBED_BATCH):
+            job.check_cancelled()
+            vecs = await embed([t for _, t in batch], subject="reembed")
+            if len(vecs) != len(batch):
+                raise RuntimeError(
+                    "embedding failed or short (model down?) — re-embed left empty and retries"
+                )
+            with db.conn() as c:
+                c.executemany(
+                    f"INSERT INTO {table}(rowid, embedding) VALUES (?, ?)",
+                    [(rid, json.dumps(v)) for (rid, _), v in zip(batch, vecs)],
+                )
+            done += len(batch)
+            job.progress(done / total, f"re-embedded {done}/{total} vectors")
+    _write_sig()
+    audit("system", "reembed", "", {"vectors": total, "sig": json.loads(_sig())})
+
+
 async def dispatch(kind: str, payload: dict, job: Job) -> None:
     """Job runner registered with jobs.submit."""
     from . import organize
@@ -210,6 +286,9 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
 
         with _INGEST_LOCK:  # writes inferred edges, rebuilds the community layer
             await consolidate.run(job)
+    elif kind == "reembed":
+        with _INGEST_LOCK:  # rewrites the vec tables ingest writes
+            await reembed_all(job)
     elif kind == "retag":
         await tagmod.retag_job(payload["tag"], job)
     elif kind == "drill":

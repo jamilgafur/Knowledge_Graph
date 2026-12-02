@@ -81,15 +81,26 @@ async def chat(
     return text
 
 
-async def embed(texts: list[str], purpose: str = "embed", subject: str = "") -> list[list[float]]:
+def prefix_texts(texts: list[str], kind: str = "doc") -> list[str]:
+    """Task prefixes (nomic-style): queries and stored documents belong to different prompt
+    spaces for embedding models trained with them ('search_query: ' vs 'search_document: ')."""
+    cfg = config.get()
+    prefix = cfg["embed_query_prefix"] if kind == "query" else cfg["embed_document_prefix"]
+    return [prefix + t for t in texts] if prefix else list(texts)
+
+
+async def embed(
+    texts: list[str], purpose: str = "embed", subject: str = "", kind: str = "doc"
+) -> list[list[float]]:
     """Embed texts via ollama /api/embed. Degrades to [] instead of raising when the model is
-    down (callers fall back to FTS-only); the failure is logged as an embed_error llm_run."""
+    down (callers fall back to FTS-only); the failure is logged as an embed_error llm_run.
+    kind="query" for search/tag lookup texts, "doc" (default) for anything stored in an index."""
     cfg = config.get()
     model = cfg["models"]["embed"]
     url = cfg["ollama_url"].rstrip("/") + "/api/embed"
     t0 = time.time()
     try:
-        resp = await _post(url, {"model": model, "input": texts})
+        resp = await _post(url, {"model": model, "input": prefix_texts(texts, kind)})
     except Exception as e:
         # degrade to FTS-only retrieval etc. instead of failing the whole call site
         llm_run(

@@ -16,6 +16,10 @@ GLOBAL_CONFIG_PATH = DATA_DIR / "config.toml"
 DEFAULTS = {
     "models": {"chat": "llama3.1:8b", "embed": "nomic-embed-text"},
     "ollama_url": os.environ.get("OLLAMA_URL", "http://ollama:11434"),
+    # nomic-embed-text task prefixes: retrieval quality drops without them. Empty both for
+    # embedding models trained without task prompts.
+    "embed_query_prefix": "search_query: ",
+    "embed_document_prefix": "search_document: ",
     "threshold_semantic_edge": 0.75,
     # passage-level similarity runs lower than title/summary similarity for the same
     # relatedness, so cross-document links get their own (lower) bar

@@ -21,15 +21,18 @@ async def search(
     fts_ranked = _fts(query, limit * 3)
     vec_ranked = await _vec(query, limit * 3)
     scores: dict[int, float] = {}
+    hits: dict[int, list[str]] = {}  # which signal lists surfaced the chunk (retrieval inspection)
     for rank, cid in enumerate(fts_ranked):
         scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)  # rank+1: RRF ranks are 1-based
+        hits.setdefault(cid, []).append("term")
     for rank, cid in enumerate(vec_ranked):
         scores[cid] = scores.get(cid, 0) + 1 / (RRF_K + rank + 1)
+        hits.setdefault(cid, []).append("vector")
     if not scores:
         return []
     # keep 2x: _hydrate's status/tag/type filters drop rows, so the final trim happens after them
     top_ids = sorted(scores, key=scores.get, reverse=True)[: limit * 2]
-    rows = _hydrate(top_ids, scores, tags, ftype)[:limit]
+    rows = _hydrate(top_ids, scores, hits, tags, ftype)[:limit]
     return rows
 
 
@@ -53,7 +56,7 @@ def _fts(query: str, limit: int) -> list[int]:
 async def _vec(query: str, limit: int) -> list[int]:
     if not db.vec_enabled():
         return []
-    vecs = await embed([query], purpose="embed", subject="search")
+    vecs = await embed([query], purpose="embed", subject="search", kind="query")
     if not vecs:
         return []
     with db.conn() as c:
@@ -65,7 +68,11 @@ async def _vec(query: str, limit: int) -> list[int]:
 
 
 def _hydrate(
-    chunk_ids: list[int], scores: dict[int, float], tags: list[str] | None, ftype: str | None
+    chunk_ids: list[int],
+    scores: dict[int, float],
+    hits: dict[int, list[str]],
+    tags: list[str] | None,
+    ftype: str | None,
 ) -> list[dict]:
     if not chunk_ids:
         return []
@@ -94,5 +101,11 @@ def _hydrate(
     # SQL IN() returns table order: re-sort to the fused ranking
     rows = sorted(db.q(sql, params), key=lambda r: order.get(r["chunk_id"], 9999))
     return [
-        {**dict(r), "snippet": r["text"][:280], "score": round(scores.get(r["chunk_id"], 0), 5)} for r in rows
+        {
+            **dict(r),
+            "snippet": r["text"][:280],
+            "score": round(scores.get(r["chunk_id"], 0), 5),
+            "signals": hits.get(r["chunk_id"], []),
+        }
+        for r in rows
     ]

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, Community, consolidateNow, GraphData, Neighborhood, NoteListItem, PathResult } from '../api';
+import { api, Community, consolidateNow, GraphData, Neighborhood, NoteListItem, PathResult, Stats } from '../api';
 import JobProgress from '../components/JobProgress';
 
 // The old force-directed whole-graph view was a hairball — this page answers "what is
@@ -27,6 +27,7 @@ export default function MapPage() {
   const [pb, setPb] = useState('');
   const [path, setPath] = useState<PathResult | null>(null);
   const [consJob, setConsJob] = useState('');
+  const [stats, setStats] = useState<Stats | null>(null);
   const [err, setErr] = useState('');
 
   const loadCommunities = () => {
@@ -50,6 +51,7 @@ export default function MapPage() {
       .catch((e) => setErr(String(e)));
     loadCommunities();
     api.get<GraphData>('/graph').then(setGraph).catch(() => {});
+    api.get<Stats>('/stats').then(setStats).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -95,6 +97,15 @@ export default function MapPage() {
         </select>
         {err && <span className="err">{err}</span>}
       </div>
+
+      {stats && (
+        <div className="stats">
+          <div className="stat"><div className="stat-v">{stats.notes}</div><div className="stat-k">notes</div></div>
+          <div className="stat"><div className="stat-v">{stats.edges}</div><div className="stat-k">relations</div></div>
+          <div className="stat"><div className="stat-v">{communities.length}</div><div className="stat-k">communities</div></div>
+          <div className="stat"><div className="stat-v">{stats.tags}</div><div className="stat-k">tags</div></div>
+        </div>
+      )}
 
       {tab === 'Communities' && (
         <div className="cards">
@@ -254,11 +265,11 @@ export default function MapPage() {
                       open
                     </Link>
                   </summary>
-                  <div className="dim small">{d.summary}</div>
+                  <div className="dim small clamp2" title={d.summary}>{d.summary}</div>
                   {kids.map((k) => (
                     <div className="tree-kid" key={k.slug}>
                       <Link to={`/notes/${k.slug}`}>{k.title}</Link>
-                      <div className="dim small">{k.summary}</div>
+                      <div className="dim small clamp2" title={k.summary}>{k.summary}</div>
                     </div>
                   ))}
                 </details>

@@ -61,7 +61,7 @@ export interface PathResult {
   hops: number;
   steps: { slug: string; title: string; via: string | null; weight: number | null }[];
 }
-export interface SearchResult { note_slug: string; title: string; snippet: string; page: number; path: string; score: number }
+export interface SearchResult { note_slug: string; title: string; snippet: string; page: number; path: string; score: number; signals: string[] }
 export interface Tag { name: string; description: string; created_by: 'user' | 'model'; note_count: number; pending_count: number }
 export interface Citation { n: number; note_slug: string; path: string; page: number; snippet: string }
 export interface ChatResponse { session_id: string; answer: string; citations: Citation[] }

@@ -208,7 +208,7 @@ gone_fid = scanner.upsert_file(
 db.run("INSERT INTO chunks(file_id, seq, text) VALUES (?,?,?)", (gone_fid, 0, "vanished source text"))
 gone_cid = db.one("SELECT id FROM chunks WHERE file_id=?", (gone_fid,))["id"]
 live_cid = db.one("SELECT id FROM chunks WHERE file_id=(SELECT id FROM files WHERE path='readme.txt')")["id"]
-rows = _hydrate([gone_cid, live_cid], {gone_cid: 0.5, live_cid: 0.5}, None, None)
+rows = _hydrate([gone_cid, live_cid], {gone_cid: 0.5, live_cid: 0.5}, {}, None, None)
 check("vanished source is not a citation", [r["chunk_id"] for r in rows] == [live_cid])
 
 # --- idle rescans must not re-hash unchanged files (the watcher rescans every 60s) ---
@@ -443,5 +443,22 @@ check(
 _all = [r["slug"] for r in db.q("SELECT slug FROM notes")]
 adapt.record("search_hit", _all)  # one oversized event: pair expansion must stay bounded
 check("pair expansion is bounded per event", adapt.adapt()["pairs"] <= 20 * 19 // 2)
+
+
+# --- re-embed heals the whole index (covsweep-lite): every passage retrievable again ---
+async def _re_embed(texts, **kw):
+    return [[float(len(t) % 7), 0.1] + [0.0] * 766 for t in texts]
+
+
+pl.embed = _re_embed
+asyncio.run(dispatch("reembed", {}, Job("smoke-reembed")))
+pl.embed = _real_embed
+if vec:
+    _gap = db.one("SELECT COUNT(*) AS n FROM chunks WHERE rowid NOT IN (SELECT rowid FROM vec_chunks)")["n"]
+    check("re-embed gives every chunk a vector", _gap == 0)
+check(
+    "re-embed records the embedding signature",
+    db.one("SELECT value FROM embedding_meta WHERE key='sig'") is not None,
+)
 
 print(f"\nSMOKE PASSED ({ok} checks)")

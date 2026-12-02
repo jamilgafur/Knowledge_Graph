@@ -144,6 +144,8 @@ setups behave exactly as before.
 |---|---|---|
 | `models.chat` | `llama3.1:8b` | Ollama model for synthesis, tagging, chat |
 | `models.embed` | `nomic-embed-text` | Ollama embedding model (768-dim) |
+| `embed_query_prefix` | `search_query: ` | Task prompt prepended to query embeddings (empty for models trained without prompts) |
+| `embed_document_prefix` | `search_document: ` | Task prompt prepended to stored embeddings — changing it (or the model) auto re-embeds the index |
 | `threshold_semantic_edge` | `0.75` | Min cosine similarity for a semantic (note-level) edge |
 | `threshold_xdoc_edge` | `0.65` | Min cosine similarity for a cross-document passage link — passage similarity runs lower than note-level, so this bar is lower |
 | `semantic_top_k` | `5` | Similar neighbors considered per note when building edges |

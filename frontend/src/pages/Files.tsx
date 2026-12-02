@@ -117,6 +117,13 @@ export default function Files() {
     () => buildTree(shown, new Set(shown.map((f) => f.folder)).size > 1),
     [shown],
   );
+  // file states as one segmented bar — the page's health at a glance, no reading
+  const counts = useMemo(() => {
+    const c: Record<string, number> = {};
+    files.forEach((f) => { c[f.status] = (c[f.status] || 0) + 1; });
+    return c;
+  }, [files]);
+  const STATES = ['indexed', 'new', 'changed', 'stale'] as const;
 
   const scan = async () => {
     setErr('');
@@ -196,6 +203,22 @@ export default function Files() {
           load();
         }} />
       ))}
+      {!!files.length && (
+        <div>
+          <div className="flowbar">
+            {STATES.map((st) =>
+              counts[st] ? (
+                <i key={st} className={`fb-${st}`} style={{ width: `${(counts[st] / files.length) * 100}%` }} />
+              ) : null,
+            )}
+          </div>
+          <div className="flow-legend">
+            {STATES.filter((st) => counts[st]).map((st) => (
+              <span key={st}><b className={`fb-${st}`} />{counts[st]} {st}</span>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="filetree">
         {!!shown.length && <Node node={tree} path="" depth={0} collapsed={collapsed} toggle={toggle} onReindex={reindex} jobs={jobs} />}
         {!shown.length && <p className="dim">No files reported yet — run a scan.</p>}

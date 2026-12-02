@@ -70,7 +70,7 @@ export default function Notes() {
               {n.level === 1 && <span className="chip">idea</span>}
               {n.level === 1 && n.parent && <span className="dim small right">↳ {n.parent}</span>}
             </div>
-            <div className="card-sum">{n.summary}</div>
+            <div className="card-sum clamp2" title={n.summary}>{n.summary}</div>
             <div className="chips">
               {n.tags.map((t) => <TagChip key={t} name={t} />)}
               <span className="dim right">{n.created_at?.slice(0, 10)}</span>

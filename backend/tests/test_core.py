@@ -669,4 +669,64 @@ check(
 )
 del os.environ["BRAIN_MCP_WRITES"]
 
+# --- embedding task prefixes, chunk context header, and the re-embed signature ---
+from app import pipeline as pl  # noqa: E402
+from app.ollama_client import prefix_texts  # noqa: E402
+
+check("query task prefix applied", prefix_texts(["q"], "query")[0] == "search_query: q")
+check("document task prefix is the default", prefix_texts(["d"])[0] == "search_document: d")
+config.patch({"embed_query_prefix": "", "embed_document_prefix": ""})
+check(
+    "empty prefixes pass text through",
+    prefix_texts(["x"], "query") == ["x"] and prefix_texts(["y"]) == ["y"],
+)
+config.patch({"embed_query_prefix": "search_query: "})
+config.patch({"embed_document_prefix": "search_document: "})
+check(
+    "chunk embed text carries its location header",
+    pl.chunk_embed_text("a/b.md", "Intro", "text") == "a/b.md\nIntro\n\ntext",
+)
+check("chunk embed text is bare without a header", pl.chunk_embed_text("", "", "t") == "t")
+
+identity.create_user("reembed")
+db.init()
+identity.current_user.set("reembed")
+db.run("INSERT INTO embedding_meta(key, value) VALUES ('sig', ?)", (pl._sig(),))
+check("matching signature needs no re-embed", pl.reembed_needed() is False)
+db.run("DELETE FROM embedding_meta")
+check("no rows yet needs no re-embed", pl.reembed_needed() is False)
+db.run("INSERT INTO notes(slug, title, summary, body_md) VALUES ('n1', 'Title', 'Sum', 'body')")
+check("stale signature + rows needs a re-embed", pl.reembed_needed() is True)
+
+
+class _FakeJob:
+    def check_cancelled(self) -> None:
+        pass
+
+    def progress(self, pct: float, message: str = "") -> None:
+        pass
+
+
+async def _fake_embed(texts, purpose="embed", subject="", kind="doc"):
+    return [[float(len(t)), 0.0] + [0.0] * 766 for t in texts]
+
+
+_orig_embed = pl.embed
+pl.embed = _fake_embed
+try:
+    asyncio.run(pl.reembed_all(_FakeJob()))
+finally:
+    pl.embed = _orig_embed
+check(
+    "re-embed records the current signature",
+    db.one("SELECT value FROM embedding_meta WHERE key='sig'")["value"] == pl._sig(),
+)
+check("re-embed settles the drift", pl.reembed_needed() is False)
+if db.vec_enabled():
+    check(
+        "re-embed stores the note vector",
+        db.one("SELECT rowid FROM vec_notes WHERE rowid=(SELECT id FROM notes WHERE slug='n1')") is not None,
+    )
+identity.current_user.set("default")
+
 print(f"\n{ok} checks passed")

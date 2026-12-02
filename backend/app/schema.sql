@@ -168,3 +168,7 @@ CREATE TABLE IF NOT EXISTS communities (
 -- vector stores (sqlite-vec); dim 768 = nomic-embed-text
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding float[768]);
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_notes  USING vec0(embedding float[768]);
+
+-- which embedding space the stored vectors were made in (model + document prefix); the
+-- watcher re-embeds everything when this drifts from the current config (pipeline.reembed)
+CREATE TABLE IF NOT EXISTS embedding_meta(key TEXT PRIMARY KEY, value TEXT);

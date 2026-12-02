@@ -19,7 +19,7 @@ from . import config, db, identity
 from . import jobs as jobmod
 from .audit import audit
 from .ingest import scanner
-from .pipeline import dispatch
+from .pipeline import dispatch, reembed_needed
 from .routes import api
 
 log = logging.getLogger("brain")
@@ -155,6 +155,10 @@ def _watcher() -> None:
                     ):
                         jobmod.submit("consolidate", {})
                         _last_consolidate[slug] = now
+                # self-healing: the embedding model/prefix changed -> one re-embed pass
+                # (submit dedupes to the running one)
+                if reembed_needed():
+                    jobmod.submit("reembed", {})
             finally:
                 identity.current_user.reset(token)
 

@@ -73,6 +73,14 @@ def submit(kind: str, payload: dict | None = None) -> str:
         )
         if running:
             return running["id"]
+    if kind == "reembed":
+        # the watcher re-checks every beat; one re-embed at a time per user
+        running = db.gone(
+            "SELECT id FROM jobs WHERE user_slug=? AND kind='reembed' AND status IN ('queued','running')",
+            (user,),
+        )
+        if running:
+            return running["id"]
     job_id = uuid.uuid4().hex[:12]
     db.grun(
         "INSERT INTO jobs(id, user_slug, kind, payload_json) VALUES (?,?,?,?)",

@@ -162,7 +162,7 @@ async def retag_job(tag_name: str, job: Job) -> None:
 
 
 async def _shortlist(tag, notes: list) -> set[int]:
-    vecs = await embed([f"{tag['name']}: {tag['description']}"], subject=f"tag:{tag['name']}")
+    vecs = await embed([f"{tag['name']}: {tag['description']}"], subject=f"tag:{tag['name']}", kind="query")
     if not vecs:
         return {n["id"] for n in notes}
     with db.conn() as c:

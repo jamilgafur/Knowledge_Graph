@@ -45,6 +45,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Embedding quality pass (stealed from ragbox/ragflow scans): task-prefixed embeddings
+  (`search_query: ` / `search_document: ` — nomic convention, configurable), chunk embeddings
+  now carry their location header (path + heading path) so name/section queries land on the
+  right passages, and an **embedding signature** (`embedding_meta`): when the embed model or
+  document prefix changes, the watcher's beat queues a `reembed` job that recomputes every
+  stored vector (no LLM calls) so one index never mixes two embedding spaces. Self-healing —
+  no manual re-index step exists because none is needed.
+- Retrieval inspection (ragflow testing-panel pattern): search results carry which signal
+  lists surfaced them (`term` / `vector` chips) and a relevance meter — the score number moved
+  into a tooltip.
+- Index coverage check in the smoke suite (ragflow covsweep idea): a `reembed` pass must give
+  every chunk a vector again, and record its signature.
 - Past chats are back: the Chat page can reopen any saved session (`/chat/sessions` existed
   and stored every turn, but no UI could ever read it back).
 - File organization has a UI at last (Files page → **Organize**): ask the model for an
@@ -100,6 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BRAIN_USER` env.
 
 ### Changed
+- The UI reads at a glance now: note/search cards sit in a responsive grid with 2-line
+  clamped summaries (full text on hover), search highlights your query terms, the Files page
+  shows a segmented pipeline flow bar (indexed / new / changed / stale) above the tree, and
+  the Map page opens with stat tiles instead of prose.
 - Controls that respond to clicks now respond to the keyboard too: search tag filters are
   real toggle buttons (Enter/Space, `aria-pressed`), file-tree folders expand/collapse with
   Enter/Space, and audit rows expand through a real button instead of the row alone.
