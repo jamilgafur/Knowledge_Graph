@@ -285,13 +285,13 @@ def get_settings():
 @api.put("/settings")
 def put_settings(body: dict):
     """Merge and persist settings to the user's TOML and return the changed subset; 400 on an
-    unknown key, a wrong type or a value outside an enum."""
+    unknown key or a wrong type."""
     try:
         cfg = config.patch(body)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     audit("user", "settings_change", "", body)
-    keys = ("models", "threshold_semantic_edge", "retag_shortlist", "scan_interval_sec", "graph_layout")
+    keys = ("models", "threshold_semantic_edge", "retag_shortlist", "scan_interval_sec")
     return {k: cfg[k] for k in keys}
 
 
@@ -367,7 +367,9 @@ def list_files(folder_id: Optional[int] = None):
     rows = db.q(
         "SELECT f.path, f.folder_id, f.type, f.size, f.status, f.sha256, f.error,"
         " n.slug AS note_slug"
-        " FROM files f LEFT JOIN notes n ON n.file_id=f.id AND n.stale=0" + where + " ORDER BY f.path",
+        " FROM files f LEFT JOIN notes n ON n.file_id=f.id AND n.stale=0 AND n.level=0"
+        + where
+        + " ORDER BY f.path",
         params,
     )
     return [{**dict(r), "folder": folders.get(r["folder_id"], "?")} for r in rows]
@@ -558,6 +560,32 @@ def get_note(slug: str):
     }
 
 
+@api.get("/notes/{slug}/path")
+def note_path(slug: str, to: str = Query(...), max_hops: int = Query(4, le=6)):
+    """Shortest chain of connections between two notes across every edge kind (multi-hop
+    reasoning). 404 on unknown notes; hops=null when the pair is not connected in range."""
+    from .ingest.linker import find_path
+
+    a = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (slug,))
+    b = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (to,))
+    if not a or not b:
+        raise HTTPException(404, f"note not found: {slug if not a else to}")
+    return find_path(a["id"], b["id"], max_hops) or {"hops": None, "steps": []}
+
+
+@api.get("/notes/{slug}/neighborhood")
+def note_neighborhood(slug: str, hops: int = Query(1, le=3), kinds: Optional[str] = None):
+    """Subgraph around a note up to N hops as Markdown triplets + node list. kinds is a
+    comma-separated edge-kind filter (wikilink, semantic, xdoc, usage, a typed predicate)."""
+    from .ingest.linker import neighborhood
+
+    n = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (slug,))
+    if not n:
+        raise HTTPException(404, "note not found")
+    klist = [k.strip() for k in kinds.split(",") if k.strip()] if kinds else None
+    return neighborhood(n["id"], hops, klist)
+
+
 @api.get("/graph")
 def graph(tag: Optional[str] = None):
     """Graph payload {nodes, links} for the client. Nodes carry tags, level, parent, degree and
@@ -617,6 +645,13 @@ def graph(tag: Optional[str] = None):
 def graph_evolve():
     """Run the self-evolution pass now instead of waiting for the watcher's timer."""
     return {"job_id": jobmod.submit("evolve", {})}
+
+
+@api.post("/graph/consolidate")
+def graph_consolidate():
+    """Run the slow consolidation pass now (community summaries + link prediction)
+    instead of waiting for the daily watcher beat."""
+    return {"job_id": jobmod.submit("consolidate", {})}
 
 
 @api.get("/domain")

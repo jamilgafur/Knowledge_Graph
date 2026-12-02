@@ -156,6 +156,12 @@ async def drill_one(slug: str) -> dict:
             )
         await embed_note(child_id, idea["title"], idea["summary"])
         made.append(child_slug)
+    try:
+        from . import triples
+
+        await triples.extract_and_store(slug)  # typed relation edges between the parts
+    except Exception as e:  # relations are enrichment; a failure must not fail the drill
+        audit("system", "triples_error", slug, {"error": str(e)[:300]})
     audit("user", "drill", slug, {"children": made, "replaced": len(old)})
     return {"parent": slug, "children": made}
 

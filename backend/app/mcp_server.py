@@ -19,7 +19,7 @@ import sys
 from . import adapt, brains, db, domain, identity
 from .audit import audit
 from .ingest.extractors import doc_date
-from .ingest.linker import backlinks, connections
+from .ingest.linker import backlinks, connections, find_path, neighborhood
 from .retrieval import search
 
 SERVER_INFO = {"name": "second-brain", "version": "0.1.0"}
@@ -39,6 +39,16 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {"limit": {"type": "integer", "default": 50, "description": "max documents"}},
+        },
+    },
+    {
+        "name": "list_communities",
+        "description": "The thematic clusters of the graph with LLM summaries (rebuilt by the "
+        "daily consolidation pass). Use this for global/sensemaking questions — overarching "
+        "themes and risks across the corpus — instead of searching for single facts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "default": 10}},
         },
     },
     {
@@ -102,12 +112,78 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]},
     },
     {
+        "name": "find_path",
+        "description": "Shortest chain of connections between two notes (multi-hop reasoning): "
+        "how does A reach B through the graph? Returns the path as step -[relation weight]-> "
+        "step. Use it to uncover hidden chains of causality between two concepts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "description": "slug of the first note"},
+                "b": {"type": "string", "description": "slug of the second note"},
+                "max_hops": {"type": "integer", "default": 4},
+            },
+            "required": ["a", "b"],
+        },
+    },
+    {
+        "name": "expand_neighborhood",
+        "description": "The subgraph around a note up to N hops as readable Markdown triplets "
+        "(subject —[relation weight]-> object) with evidence quotes where the graph has them. "
+        "relations filters edge kinds (e.g. only wikilink or a typed predicate).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string"},
+                "hops": {"type": "integer", "default": 1, "description": "1-3"},
+                "relations": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "edge kinds to include",
+                },
+            },
+            "required": ["slug"],
+        },
+    },
+    {
         "name": "note_context",
         "description": "Provenance for a note: source path, content hash, page count, "
         "tags with rationale + confidence.",
         "inputSchema": {"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]},
     },
 ]
+
+# write tools are OFF by default: the MCP contract is read-only unless the operator opts in
+# with BRAIN_MCP_WRITES=1. Clients only ever see the tools they may actually call.
+WRITE_TOOLS = [
+    {
+        "name": "commit_memory",
+        "description": "Write one fact learned during this conversation into the knowledge "
+        "graph as a typed relation between two notes (existing ones matched by title, new "
+        "ones created as asserted concepts). Corroborating an existing fact raises its "
+        "confidence. Every commit is audited.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string", "description": "note title or slug"},
+                "predicate": {"type": "string", "description": "snake_case relation, e.g. depends_on"},
+                "object": {"type": "string", "description": "note title or slug"},
+                "source": {
+                    "type": "string",
+                    "description": "where the fact came from (chat, tool output, ... )",
+                },
+            },
+            "required": ["subject", "predicate", "object", "source"],
+        },
+    },
+]
+
+
+def writes_enabled() -> bool:
+    """Whether an MCP client may write to the graph. Opt-in via env (server start), so a
+    read-only deployment can never be mutated from a client."""
+    return os.environ.get("BRAIN_MCP_WRITES", "") == "1"
+
 
 RESOURCES = [
     {
@@ -152,13 +228,107 @@ def _note_index(limit: int = 200) -> list[dict]:
     ]
 
 
+async def commit_memory(args: dict) -> str:
+    """Write one conversation-learned fact into the graph: subject/object resolve to notes
+    by slug or case-insensitive title, or become new 'asserted' notes (level 2: out of the
+    document/idea views, still in the graph). The edge corroborates on repeat commits
+    (confidence +0.1) instead of duplicating. Everything lands in the audit log."""
+    from .ingest.notes import embed_note, unique_slug
+    from .ingest.triples import normalize_predicate
+
+    subject = str(args.get("subject", "")).strip()
+    pred = normalize_predicate(args.get("predicate", ""))
+    obj = str(args.get("object", "")).strip()
+    source = str(args.get("source", "")).strip()[:500]
+    if not subject or not obj or not pred:
+        return "subject, predicate and object are required (predicate must normalize to snake_case)"
+    created: list[tuple[int, str]] = []
+
+    def resolve(name: str) -> int:
+        n = db.one(
+            "SELECT id FROM notes WHERE stale=0 AND (slug=? OR lower(title)=lower(?)) ORDER BY level LIMIT 1",
+            (name, name),
+        )
+        if n:
+            return n["id"]
+        slug = unique_slug(name)
+        with db.conn() as c:
+            cur = c.execute(
+                "INSERT INTO notes(slug, level, kind, title, summary, body_md) VALUES (?,?,?, ?,?,?)",
+                (
+                    slug,
+                    2,
+                    "asserted",
+                    name,
+                    f"asserted over MCP: {pred}",
+                    f"# {name}\n\n`asserted` — committed over MCP ({pred}).\n",
+                ),
+            )
+            nid = cur.lastrowid
+        created.append((nid, name))
+        return nid
+
+    a, b = resolve(subject), resolve(obj)
+    if a == b:
+        return "subject and object resolve to the same note"
+    with db.conn() as c:
+        c.execute(
+            "INSERT INTO edges(src_note, dst_note, kind, weight, evidence, confidence, is_inferred)"
+            " VALUES (?,?,?,?,?,?,0) ON CONFLICT(src_note, dst_note, kind) DO UPDATE SET"
+            " confidence=MIN(1.0, edges.confidence + 0.1), weight=MIN(1.0, edges.weight + 0.1),"
+            " evidence=excluded.evidence",
+            (
+                a,
+                b,
+                pred,
+                0.5,
+                json.dumps({"actor": "mcp:client", "source": source}),
+                0.5,
+            ),
+        )
+    for nid, name in created:  # best-effort: a missing embedder must not lose the fact
+        try:
+            await embed_note(nid, name, f"{pred} {obj}" if nid == a else f"{pred} {subject}")
+        except Exception:
+            pass
+    audit("mcp:client", "commit_memory", f"{subject} -[{pred}]-> {obj}", {"source": source[:200]})
+    return json.dumps(
+        {
+            "committed": True,
+            "subject": subject,
+            "predicate": pred,
+            "object": obj,
+            "created_notes": [s for _, s in created],
+        }
+    )
+
+
 async def call_tool(name: str, args: dict) -> str:
     """Run one MCP tool and return its result as JSON text. Missing notes/paths come back as
     plain text, not exceptions — only real failures propagate to handle() as JSON-RPC errors."""
     if name == "list_brains":
         return json.dumps(brains.list_brains())
+    if name == "commit_memory":
+        if not writes_enabled():
+            return "write tools are disabled: start the server with BRAIN_MCP_WRITES=1 to allow commit_memory"
+        return await commit_memory(args)
     if name == "domain_overview":
         return json.dumps(domain.overview(int(args.get("limit", 50))))
+    if name == "list_communities":
+        return json.dumps(
+            [
+                {
+                    "label": r["label"],
+                    "summary": r["summary"],
+                    "size": r["size"],
+                    "members": json.loads(r["members_json"] or "[]")[:10],
+                }
+                for r in db.q(
+                    "SELECT * FROM communities ORDER BY size DESC LIMIT ?",
+                    (min(int(args.get("limit", 10)), 50),),
+                )
+            ]
+        )
     if name == "list_notes":
         rows = _note_index(min(int(args.get("limit", 50)), 200))
         if args.get("tag"):
@@ -223,6 +393,18 @@ async def call_tool(name: str, args: dict) -> str:
         if not n:
             return f"note not found: {args['slug']}"
         return json.dumps({"note": dict(n), "connections": connections(n["id"])})
+    if name == "find_path":
+        a = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (args["a"],))
+        b = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (args["b"],))
+        if not a or not b:
+            return f"note not found: {args['a'] if not a else args['b']}"
+        p = find_path(a["id"], b["id"], int(args.get("max_hops", 4)))
+        return json.dumps(p) if p else f"no connection within {int(args.get('max_hops', 4))} hops"
+    if name == "expand_neighborhood":
+        n = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (args["slug"],))
+        if not n:
+            return f"note not found: {args['slug']}"
+        return json.dumps(neighborhood(n["id"], int(args.get("hops", 1)), args.get("relations")))
     if name == "note_context":
         n = db.one(
             "SELECT n.id, n.slug, n.title, f.path, f.sha256, f.meta_json FROM notes n"
@@ -298,7 +480,7 @@ async def handle(req: dict) -> str | None:
         return reply(rid, {})
     if method == "tools/list":
         audit("mcp:client", "mcp_call", "tools/list")
-        return reply(rid, {"tools": TOOLS})
+        return reply(rid, {"tools": TOOLS + (WRITE_TOOLS if writes_enabled() else [])})
     if method == "resources/list":
         return reply(rid, {"resources": RESOURCES})
     if method == "resources/templates/list":

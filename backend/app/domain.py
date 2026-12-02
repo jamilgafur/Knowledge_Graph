@@ -99,6 +99,15 @@ def overview(limit: int = 50) -> dict:
         )
     ]
     dated = sorted((d for d in (doc["date"] for doc in docs) if d))
+    communities = [
+        {
+            "label": r["label"],
+            "summary": r["summary"],
+            "size": r["size"],
+            "members": json.loads(r["members_json"] or "[]")[:8],
+        }
+        for r in db.q("SELECT * FROM communities ORDER BY size DESC LIMIT 10")
+    ]
     return {
         "stats": {
             "documents": len(docs),
@@ -110,10 +119,10 @@ def overview(limit: int = 50) -> dict:
         "documents": docs,
         "key_ideas": key_ideas,
         "connections": connections,
+        "communities": communities,  # cluster summaries (rebuilt by the consolidate job)
         "usage": adapt.interest(5),  # what the corpus is being used for right now
         "tags": tags,
         "settings": {
             "chat_model": cfg["models"]["chat"],
-            "graph_layout": cfg.get("graph_layout", "force"),
         },
     }

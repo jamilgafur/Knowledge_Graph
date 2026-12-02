@@ -35,11 +35,17 @@ class SPAStaticFiles(StaticFiles):
         """Serve index.html for unknown non-API paths so client-side routes survive a hard
         refresh; /api misses keep their real JSON 404."""
         try:
-            return await super().get_response(path, scope)
+            resp = await super().get_response(path, scope)
         except HTTPException as e:
-            if e.status_code == 404 and not path.startswith("api/"):
-                return await super().get_response("index.html", scope)
-            raise
+            if e.status_code != 404 or path.startswith("api/"):
+                raise
+            resp = await super().get_response("index.html", scope)
+            path = "index.html"
+        # a cached shell outlives a redeploy and strands the browser on the old bundle
+        # ("." is Starlette's normalized root path)
+        if path in ("", ".") or path.endswith("/") or path.endswith(".html"):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
 
 FRONTEND_DIR = Path(os.environ.get("BRAIN_FRONTEND_DIR", "/frontend/dist"))
@@ -92,8 +98,10 @@ _last_scan: dict[str, float] = {}
 _last_sig: dict[str, tuple] = {}
 _last_heal: dict[str, float] = {}
 _last_evolve: dict[str, float] = {}
+_last_consolidate: dict[str, float] = {}
 EVOLVE_INTERVAL_SEC = 600  # self-evolution pass: recompute connections when idle
 HEAL_INTERVAL_SEC = 600  # how often the watcher chases errored/un-indexed files on an unchanged tree
+CONSOLIDATE_INTERVAL_SEC = 86400  # the slow loop: community summaries + link prediction (LLM-heavy)
 
 
 def _watcher() -> None:
@@ -139,6 +147,14 @@ def _watcher() -> None:
                     ):
                         jobmod.submit("evolve", {})
                         _last_evolve[slug] = now
+                if now - _last_consolidate.get(slug, 0) >= CONSOLIDATE_INTERVAL_SEC:
+                    if not db.gone(
+                        "SELECT id FROM jobs WHERE kind='consolidate' AND status IN ('queued','running')"
+                        " AND user_slug=?",
+                        (slug,),
+                    ):
+                        jobmod.submit("consolidate", {})
+                        _last_consolidate[slug] = now
             finally:
                 identity.current_user.reset(token)
 

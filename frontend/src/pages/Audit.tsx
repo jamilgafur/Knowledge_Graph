@@ -57,7 +57,16 @@ export default function Audit() {
                 <td><span className="badge">{r.actor}</span></td>
                 <td>{r.action}</td>
                 <td className="mono small break">{r.subject}</td>
-                <td className="dim">{open === r.id ? '▾' : '▸'}</td>
+                <td className="dim">
+                  {/* real button: the row click is a pointer convenience, this is the keyboard path */}
+                  <button
+                    className="btn link"
+                    aria-expanded={open === r.id}
+                    onClick={(e) => { e.stopPropagation(); setOpen(open === r.id ? null : r.id); }}
+                  >
+                    {open === r.id ? '▾' : '▸'}
+                  </button>
+                </td>
               </tr>
               {open === r.id && (
                 <tr>

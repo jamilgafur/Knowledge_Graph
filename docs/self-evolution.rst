@@ -40,8 +40,8 @@ What ``adapt()`` does, deterministically (signals in, edges out):
 Where you see it
 ----------------
 
-- **Graph page** — ``usage`` is an edge-kind toggle alongside wikilink/semantic:
-  usage edges appear between notes people keep using together.
+- **Map page** — ``usage`` relations show up in the Neighborhood view alongside
+  wikilink/semantic/xdoc: notes people keep using together are linked.
 - **Domain map** (``GET /api/domain`` / MCP ``domain_overview``) — a ``usage``
   block: the notes currently being used most (with view/search/cite counts) and
   the queries pulling them up. This is the "what is hot right now" orientation
@@ -63,7 +63,42 @@ Ingestion is the other half. When new uploads land:
   method, metric, …) so new and old notes interlink structurally;
 - link rebuilding runs wholesale after every ingest and drill, so stale edges
   never survive a change;
-- the periodic ``evolve`` job re-heals anything an offline model call missed.
+- the periodic ``evolve`` job re-heals anything an offline model call missed;
+- after every drill, a relation-extraction pass writes **typed triples**
+  (subject —predicate→ object) between the document and its parts. Predicates
+  are self-composing: the model sees the relation kinds the corpus already uses
+  and reuses one or mints a new ``snake_case`` kind, so the ontology grows with
+  the corpus. Dangling subjects/objects are dropped — links never dangle.
+
+The slow loop: consolidation
+----------------------------
+
+Once a day (``POST /api/graph/consolidate`` to run it now), a heavier pass runs
+while the graph is idle — the equivalent of a sleep-consolidation cycle:
+
+- **communities** — label propagation clusters densely connected notes; each
+  cluster (size ≥ 2) becomes a row in the ``communities`` table with an
+  LLM-written label and summary (the biggest 8 per run; the rest fall back to
+  member titles). This is the *global* layer: MCP ``list_communities`` and the
+  ``communities`` block of the domain map answer thematic questions across the
+  whole corpus instead of single-fact lookups.
+- **link prediction** — Adamic-Adar finds note pairs that share neighbors but
+  have no direct edge; one batched LLM call judges which are real, and the
+  confirmed ones are written as ``inferred`` edges (``is_inferred=1``, evidence
+  records the shared neighbors and the rationale). Inferred edges are rewritten
+  wholesale each run: a bad guess never survives the next consolidation.
+
+Typed and committed edges survive the wholesale rebuilds of the computed kinds
+(``wikilink``/``semantic``/``xdoc``/``usage``), which only replace their own.
+
+Writing facts from a conversation
+---------------------------------
+
+With ``BRAIN_MCP_WRITES=1`` the MCP server also advertises ``commit_memory``,
+so an LLM client can write a fact it learned mid-conversation into the graph
+(subject/object become notes on first mention, the edge is audited, and a
+repeat commit raises ``confidence`` instead of duplicating). Off by default:
+the read-only MCP contract holds unless the operator opts in.
 
 Tuning knobs (``app/adapt.py``): ``WINDOW_DAYS`` (30), ``HALF_LIFE_DAYS`` (7),
 ``MIN_CO`` (2), ``MAX_EDGES`` (200). The signal kinds and their weights live in

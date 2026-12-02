@@ -3,6 +3,7 @@ connections discovered by the vector index (each with the connecting quotes + pa
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
 
@@ -181,3 +182,131 @@ def backlinks(note_id: int) -> list[dict]:
         else:
             out[d["slug"]] = d
     return list(out.values())
+
+
+HOP_COST = 1000.0  # dominates the per-hop weight term (max 1.0): fewest hops wins, links break ties
+
+
+def path_in(
+    edge_rows: list[tuple[int, int, str, float]], src: int, dst: int, max_hops: int = 4
+) -> list | None:
+    """Pure: shortest undirected path src->dst over (a, b, kind, weight) rows, ties broken by
+    strongest links (cost per hop = HOP_COST + 1-weight, so hop count always dominates).
+    Returns [(node, via_kind, via_weight), ...] — via_* is None for src — or None when they
+    are not connected within max_hops."""
+    if src == dst:
+        return [(src, None, None)]
+    adj: dict[int, list] = {}
+    for a, b, kind, w in edge_rows:
+        w = max(0.0, min(1.0, float(w or 1.0)))
+        adj.setdefault(a, []).append((b, kind, w))
+        adj.setdefault(b, []).append((a, kind, w))
+    best: dict[int, tuple[float, int, tuple | None]] = {
+        src: (0.0, 0, None)
+    }  # node -> (cost, hops, (prev, kind, w))
+    heap: list[tuple[float, int, int]] = [(0.0, 0, src)]
+    while heap:
+        cost, hops, node = heapq.heappop(heap)
+        if node == dst:
+            break
+        if hops >= max_hops:
+            continue
+        for nb, kind, w in adj.get(node, ()):
+            ncost = cost + HOP_COST + (1.0 - w)
+            cur = best.get(nb)
+            if cur is None or ncost < cur[0]:
+                best[nb] = (ncost, hops + 1, (node, kind, w))
+                heapq.heappush(heap, (ncost, hops + 1, nb))
+    if dst not in best:
+        return None
+    out = []
+    node = dst
+    while node != src:
+        prev, kind, w = best[node][2]
+        out.append((node, kind, w))
+        node = prev
+    out.reverse()
+    return [(src, None, None)] + out
+
+
+def find_path(src_note: int, dst_note: int, max_hops: int = 4) -> dict | None:
+    """Shortest chain of connections between two notes across every edge kind — the hidden
+    causal chains between concepts. Returns {hops, steps: [{slug, title, via, weight}]} with
+    the edge kind/weight that led INTO each step, or None when unconnected within max_hops."""
+    rows = [
+        (r["src_note"], r["dst_note"], r["kind"], float(r["weight"] or 1.0))
+        for r in db.q("SELECT src_note, dst_note, kind, weight FROM edges")
+    ]
+    path = path_in(rows, src_note, dst_note, max_hops)
+    if path is None:
+        return None
+    meta = {r["id"]: r for r in db.q("SELECT id, slug, title FROM notes WHERE stale=0")}
+    steps = []
+    for nid, via, w in path:
+        n = meta.get(nid)
+        steps.append(
+            {"slug": n["slug"] if n else None, "title": n["title"] if n else None, "via": via, "weight": w}
+        )
+    return {"hops": len(path) - 1, "steps": steps}
+
+
+def neighborhood(note_id: int, hops: int = 1, kinds: list[str] | None = None) -> dict:
+    """Subgraph around a note up to N hops as readable Markdown triplets — what an LLM gets
+    instead of raw query results. kinds filters edge kinds (None = all). Internal ids never
+    leave this function: the payload is slugs + titles + triplet lines with evidence quotes."""
+    hops = max(1, min(int(hops), 3))
+    rows = db.q(
+        "SELECT e.src_note, e.dst_note, e.kind, e.weight, e.evidence,"
+        " a.slug AS aslug, a.title AS atitle, b.slug AS bslug, b.title AS btitle"
+        " FROM edges e JOIN notes a ON a.id=e.src_note JOIN notes b ON b.id=e.dst_note"
+        " WHERE a.stale=0 AND b.stale=0"
+    )
+    kindset = {k.lower() for k in kinds} if kinds else None
+    # filter once so the pruned kind is gone from traversal AND output
+    rows = [r for r in rows if not kindset or r["kind"].lower() in kindset]
+    adj: dict[int, list] = {}
+    for r in rows:
+        adj.setdefault(r["src_note"], []).append(r)
+        adj.setdefault(r["dst_note"], []).append(r)
+    depth = {note_id: 0}
+    frontier = [note_id]
+    for d in range(1, hops + 1):
+        nxt = []
+        for nid in frontier:
+            for r in adj.get(nid, ()):
+                other = r["dst_note"] if r["src_note"] == nid else r["src_note"]
+                if other not in depth:
+                    depth[other] = d
+                    nxt.append(other)
+        frontier = nxt
+    lines = []
+    seen: set[tuple] = set()
+    for r in rows:
+        if r["src_note"] not in depth or r["dst_note"] not in depth:
+            continue
+        key = (min(r["src_note"], r["dst_note"]), max(r["src_note"], r["dst_note"]), r["kind"])
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"- {r['atitle']} —[{r['kind']} {float(r['weight'] or 1.0):.2f}]→ {r['btitle']}")
+        ev = r["evidence"] or ""
+        try:
+            ev = json.loads(ev)
+        except ValueError:
+            ev = {}
+        quotes = []
+        if isinstance(ev, dict):
+            for side in ("a", "b"):
+                q = (ev.get(side) or {}).get("quote", "")
+                if q:
+                    quotes.append(f"  > {q[:160]}")
+            if ev.get("quote"):
+                quotes.append(f"  > {str(ev['quote'])[:160]}")
+        lines.extend(quotes[:2])
+    nodes = [
+        {"slug": r["slug"], "title": r["title"], "hops": depth[r["id"]]}
+        for r in db.q("SELECT id, slug, title FROM notes WHERE stale=0")
+        if r["id"] in depth
+    ]
+    nodes.sort(key=lambda n: (n["hops"], n["title"]))
+    return {"nodes": nodes, "triplets": "\n".join(lines), "edge_count": len(seen)}

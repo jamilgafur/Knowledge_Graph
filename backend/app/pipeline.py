@@ -205,6 +205,11 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
     elif kind == "evolve":
         with _INGEST_LOCK:  # edge rebuilds are delete-all + re-insert
             await evolve(job)
+    elif kind == "consolidate":
+        from . import consolidate  # lazy: the daily job, not part of the ingest hot path
+
+        with _INGEST_LOCK:  # writes inferred edges, rebuilds the community layer
+            await consolidate.run(job)
     elif kind == "retag":
         await tagmod.retag_job(payload["tag"], job)
     elif kind == "drill":

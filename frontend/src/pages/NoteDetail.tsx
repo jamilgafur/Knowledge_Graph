@@ -1,17 +1,24 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { api, drill, NoteDetail as Note, Tag } from '../api';
+import { api, drill, NoteDetail as Note, NoteListItem, Tag } from '../api';
 import TagChip from '../components/TagChip';
 import JobProgress from '../components/JobProgress';
 
-// Inline markdown: [[wikilink|label]], `code`, **bold**, *italic*
-function renderInline(text: string): ReactNode[] {
+// Inline markdown: [[wikilink|label]], `code`, **bold**, *italic*.
+// Wikilinks are written as [[title]], while routes are /notes/<slug> — so they resolve
+// through the title->slug map the page loads (unresolved targets render as plain text).
+function renderInline(text: string, links: Map<string, string>): ReactNode[] {
   const out: ReactNode[] = [];
   const re = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\n]+)\*/g;
   let last = 0, k = 0, m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     if (m.index > last) out.push(text.slice(last, m.index));
-    if (m[1] !== undefined) out.push(<Link key={k++} className="wiki" to={`/notes/${m[1].trim()}`}>{m[2] ?? m[1]}</Link>);
+    if (m[1] !== undefined) {
+      const target = links.get(m[1].trim().toLowerCase());
+      out.push(target
+        ? <Link key={k++} className="wiki" to={`/notes/${target}`}>{m[2] ?? m[1]}</Link>
+        : <span key={k++} className="wiki" title="no note with this title yet">{m[2] ?? m[1]}</span>);
+    }
     else if (m[3] !== undefined) out.push(<code key={k++}>{m[3]}</code>);
     else if (m[4] !== undefined) out.push(<strong key={k++}>{m[4]}</strong>);
     else out.push(<em key={k++}>{m[5]}</em>);
@@ -22,13 +29,13 @@ function renderInline(text: string): ReactNode[] {
 }
 
 // Block-level markdown: headings, fenced code, ul/ol lists, paragraphs.
-function Markdown({ text }: { text: string }) {
+function Markdown({ text, links }: { text: string; links: Map<string, string> }) {
   const blocks: ReactNode[] = [];
   let list: { ol: boolean; items: string[] } | null = null;
   let code: string[] | null = null;
   const flushList = (key: string) => {
     if (list?.items.length) {
-      const items = list.items.map((it, i) => <li key={i}>{renderInline(it)}</li>);
+      const items = list.items.map((it, i) => <li key={i}>{renderInline(it, links)}</li>);
       blocks.push(list.ol ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>);
     }
     list = null;
@@ -44,7 +51,7 @@ function Markdown({ text }: { text: string }) {
     if (h) {
       flushList(`l${i}`);
       const T = `h${h[1].length}` as 'h1' | 'h2' | 'h3' | 'h4';
-      blocks.push(<T key={i}>{renderInline(h[2])}</T>);
+      blocks.push(<T key={i}>{renderInline(h[2], links)}</T>);
       return;
     }
     const ul = /^\s*[-*•]\s+(.*)/.exec(line);
@@ -56,7 +63,7 @@ function Markdown({ text }: { text: string }) {
       return;
     }
     flushList(`l${i}`);
-    if (line.trim()) blocks.push(<p key={i}>{renderInline(line)}</p>);
+    if (line.trim()) blocks.push(<p key={i}>{renderInline(line, links)}</p>);
   });
   flushList('end');
   const tailCode = code as string[] | null;
@@ -67,6 +74,7 @@ function Markdown({ text }: { text: string }) {
 export default function NoteDetail() {
   const { slug = '' } = useParams();
   const [note, setNote] = useState<Note | null>(null);
+  const [links, setLinks] = useState<Map<string, string>>(new Map());
   const [allTags, setAllTags] = useState<Tag[]>([]);
   const [newTag, setNewTag] = useState('');
   const [mkName, setMkName] = useState('');
@@ -79,6 +87,12 @@ export default function NoteDetail() {
   const load = useCallback(() => {
     api.get<Note>(`/notes/${slug}`).then(setNote).catch((e) => setErr(String(e)));
     api.get<Tag[]>('/tags').then(setAllTags).catch(() => {});
+    // wikilinks carry titles; routes need slugs
+    api.get<NoteListItem[]>('/notes').then((ns) => {
+      const m = new Map<string, string>();
+      ns.forEach((n) => { m.set(n.title.toLowerCase(), n.slug); m.set(n.slug.toLowerCase(), n.slug); });
+      setLinks(m);
+    }).catch(() => {});
   }, [slug]);
   useEffect(load, [load]);
 
@@ -143,7 +157,7 @@ export default function NoteDetail() {
           </form>
         </div>
         {err && <p className="err">{err}</p>}
-        <Markdown text={note.body_md} />
+        <Markdown text={note.body_md} links={links} />
         {!!note.children.length && (
           <section className="panel">
             <h3>Ideas</h3>

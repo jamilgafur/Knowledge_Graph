@@ -75,9 +75,12 @@ CREATE TABLE IF NOT EXISTS note_tags (
 CREATE TABLE IF NOT EXISTS edges (
   src_note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   dst_note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL,                  -- wikilink | semantic
+  kind TEXT NOT NULL,                  -- wikilink | semantic | xdoc | usage | inferred | <typed predicate>
   weight REAL DEFAULT 1.0,
   evidence TEXT DEFAULT '',
+  confidence REAL DEFAULT 1.0,         -- extraction certainty + corroboration count
+  is_inferred INTEGER DEFAULT 0,       -- 1 = synthesized by link prediction, not read from a source
+  created_at TEXT DEFAULT (datetime('now')),
   PRIMARY KEY (src_note, dst_note, kind)
 );
 
@@ -150,6 +153,17 @@ CREATE TABLE IF NOT EXISTS signals (
 );
 CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(created_at);
 CREATE INDEX IF NOT EXISTS idx_signals_note ON signals(note_id);
+
+-- community layer: clusters of densely connected notes with an LLM summary, rebuilt
+-- wholesale by the consolidate job (app/consolidate.py). key = smallest note id of the cluster
+CREATE TABLE IF NOT EXISTS communities (
+  key TEXT PRIMARY KEY,
+  label TEXT DEFAULT '',
+  summary TEXT DEFAULT '',
+  members_json TEXT DEFAULT '[]',      -- member note slugs
+  size INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now'))
+);
 
 -- vector stores (sqlite-vec); dim 768 = nomic-embed-text
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding float[768]);

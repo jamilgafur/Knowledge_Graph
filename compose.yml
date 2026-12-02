@@ -17,9 +17,10 @@ services:
       - ${SOURCES_ROOT:-${SOURCE_DIR:-./papers}}:/sources:ro
       - brain_data:/data
     ports:
-      # loopback only — identity tagging, not authentication (see SECURITY.md).
-      # For a tailnet/LAN: export BRAIN_BIND=100.x.y.z:8000 (or 0.0.0.0:8000) first.
-      - "${BRAIN_BIND:-127.0.0.1:8000}:8000"
+      # loopback for local tools, tailnet bind for phones/laptops. Identity tagging, not
+      # authentication (see SECURITY.md) — keep BRAIN_BIND a tailnet IP, not 0.0.0.0.
+      - "127.0.0.1:8000:8000"
+      - "${BRAIN_BIND:-100.92.15.11:8000}:8000"
     depends_on:
       ollama:
         condition: service_healthy

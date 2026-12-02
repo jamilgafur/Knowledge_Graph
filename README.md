@@ -54,20 +54,21 @@ Multiple people can share one instance — each gets a fully independent brain.
   documents on its own: near-matching passages across files become edges carrying both quotes
   and page numbers as evidence. Recomputed after every ingest, by a periodic `evolve` job, and
   on demand via `POST /api/graph/evolve`.
-- **Graph layouts** — force-directed (default) or a chronological timeline (left = older,
-  undated notes at right), set per user as `graph_layout` in Settings. The graph has live
-  physics controls — repulsion, attraction, link distance, gravity, motion decay — that
-  persist per browser.
+- **Map page** — the corpus as four readable views instead of a hairball: community
+  clusters (LLM summaries), typed relation lists with evidence quotes and a find-path
+  tool, a collapsible document → idea outline, and a small radial ego network per note
+  (click to re-center). Old `/graph` links redirect.
 - **Multiple knowledge graphs** — register named brains (`/data/brains.toml`), point an LLM
   at each by name (`python -m app.mcp_server --brain harness`), and generate MCP client
   config for all of them with `scripts/mcp_config.py`.
 - **Domain map** — `GET /api/domain` / MCP `domain_overview`: one call that lays out a
   corpus of papers — documents with dates, their breakdown facets, key ideas, the strongest
   cross-document connections with quotes and pages, and tags.
-- **Self-evolving** — grows from new uploads (auto-breakdown, wholesale link rebuild) and
-  adapts to how it is used: searches, reads and LLM citations forge `usage` edges between
-  notes people keep using together, which fade again when attention moves on
-  (`docs/self-evolution.rst`).
+- **Self-evolving** — grows from new uploads (auto-breakdown, typed relation triples, wholesale
+  link rebuild) and adapts to how it is used: searches, reads and LLM citations forge `usage`
+  edges between notes people keep using together, which fade again when attention moves on
+  (`docs/self-evolution.rst`). A daily consolidation pass adds the thematic layer — community
+  summaries (`list_communities`) — and inferred links between structurally close notes.
 - **Drill-down** — decompose any note (or a batch) into level-1 "idea" notes that inherit tags
   and link to each other. The graph has a detail slider from clustered overview down to ideas.
 - **Tag system** — create a tag with a description; a re-tag job asks the LLM to confirm each
@@ -76,7 +77,9 @@ Multiple people can share one instance — each gets a fully independent brain.
 - **Hybrid search** — FTS5 + vector (sqlite-vec) retrieval, reciprocal rank fusion.
 - **Cited chat** — RAG answers with `[n]` citations resolving to note → file path → page.
 - **MCP server** — expose the brain to any Model Context Protocol client (Claude Desktop,
-  OpenCode, …) as read-only tools, so any LLM can find sources and references in it.
+  OpenCode, …) as read-only tools, so any LLM can find sources and references in it — plus
+  multi-hop tools (`find_path`, `expand_neighborhood`) and, only with `BRAIN_MCP_WRITES=1`,
+  a `commit_memory` write tool that records conversation facts with audit + provenance.
 - **Audit trail** — every LLM call, tag decision, scan, chat and setting change is logged and
   exportable as JSONL/CSV.
 - **Tuned for modest hardware** — runs well on a 6-core CPU + 6GB GPU (see
@@ -109,7 +112,7 @@ Two optional overrides to set before `make up`:
 | Variable | Default | Meaning |
 |---|---|---|
 | `OLLAMA_URL` | in-stack `http://ollama:11434` | point at a remote model server instead (e.g. a GPU box) |
-| `BRAIN_BIND` | `127.0.0.1:8000` | where the UI listens (`0.0.0.0:8000` or a tailnet IP to serve other machines) |
+| `BRAIN_BIND` | `100.92.15.11:8000` | second bind for phones/laptops — the UI is always also on `127.0.0.1:8000` (keep this a tailnet IP, see SECURITY.md) |
 
 Open **http://localhost:8000**. The first scan starts automatically within a minute
 (or trigger it from the Files page).
@@ -147,7 +150,6 @@ setups behave exactly as before.
 | `retag_shortlist` | `150` | Max notes the re-tag job asks the LLM about |
 | `scan_interval_sec` | `60` | Watcher rescan interval |
 | `scan_batch_limit` | `50` | Max files ingested per scan pass (rest continues next pass) |
-| `graph_layout` | `force` | Graph arrangement: `force` (physics) or `timeline` (chronological, left = older; dates come from document metadata, else file time) |
 | `chat_top_k` | `8` | Passages retrieved per chat answer |
 | `chunk_chars` / `chunk_overlap` | `2000` / `200` | Retrieval chunking |
 
@@ -262,8 +264,8 @@ Browse the interactive docs at **http://localhost:8000/docs** (FastAPI OpenAPI).
 ```
 
 - **backend/** — Python 3.12, FastAPI, SQLite + FTS5 + sqlite-vec, Ollama client.
-- **frontend/** — React + Vite + TypeScript, plain CSS, three runtime deps
-  (react, react-router-dom, react-force-graph-2d).
+- **frontend/** — React + Vite + TypeScript, plain CSS, two runtime deps
+  (react, react-router-dom).
 - Project scope is the SQLite connection: queries run against the active project's DB, so a
   forgotten filter can never leak across projects.
 - One note per source file (`level 0`); drilled "idea" notes (`level 1`) under it.
@@ -284,7 +286,7 @@ Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 
   `executemany` batch inserts; the pragma stack is bench-backed (~27% faster hot
   queries than defaults, see `docs/performance.rst` / `scripts/bench_sqlite.py`).
 - **Frontend** — route-level code splitting: 426KB single bundle → 186KB shell plus
-  0.3–6KB page chunks; the 210KB force-graph library loads only on the Graph page.
+  0.3–7KB page chunks; the old 210KB force-graph library is gone with the hairball it drew.
 - **Container** — multi-stage build and `pip --no-compile` (dead `.pyc` under
   `PYTHONDONTWRITEBYTECODE=1`): image 871MB → 794MB.
 - **Transfer** — GZipMiddleware: a 5KB graph payload ships as ~700B over the wire.
@@ -341,5 +343,5 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and
 
 Built on [Ollama](https://ollama.com/), [PyMuPDF](https://pymupdf.readthedocs.io/),
 [Tesseract](https://tesseract-ocr.github.io/), [Trafilatura](https://trafilatura.readthedocs.io/),
-[sqlite-vec](https://github.com/asg017/sqlite-vec), [react-force-graph](https://github.com/vasturiano/react-force-graph),
+[sqlite-vec](https://github.com/asg017/sqlite-vec),
 and the SQLite FTS5 module.

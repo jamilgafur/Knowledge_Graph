@@ -28,12 +28,7 @@ DEFAULTS = {
     "chat_top_k": 8,
     # frame budget: max files ingested per scan pass; remainder retried on the next scan
     "scan_batch_limit": 50,
-    # graph arrangement: "force" (default physics) or "timeline" (chronological, left = older)
-    "graph_layout": "force",
 }
-
-# enum settings: value must be one of the set
-_CHOICES = {"graph_layout": {"force", "timeline"}}
 
 _lock = threading.Lock()
 _cfg: dict[str, dict] = {}  # per user slug
@@ -83,8 +78,6 @@ def patch(updates: dict) -> dict:
     for k, v in updates.items():
         if k not in DEFAULTS:
             raise ValueError(f"unknown setting: {k}")
-        if k in _CHOICES and v not in _CHOICES[k]:
-            raise ValueError(f"{k} must be one of {sorted(_CHOICES[k])}, got {v!r}")
         if isinstance(v, dict) and isinstance(cfg.get(k), dict):
             cfg[k].update(v)
         elif isinstance(DEFAULTS[k], float) and isinstance(v, (int, float)):
@@ -119,5 +112,4 @@ def public_settings() -> dict:
         "retag_shortlist": c["retag_shortlist"],
         "scan_interval_sec": c["scan_interval_sec"],
         "scan_batch_limit": c["scan_batch_limit"],
-        "graph_layout": c["graph_layout"],
     }

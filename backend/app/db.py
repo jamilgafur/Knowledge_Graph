@@ -141,6 +141,13 @@ def _migrate(c: sqlite3.Connection) -> None:
         r[1] for r in c.execute("PRAGMA table_info(signals)").fetchall()
     }:
         c.execute("ALTER TABLE signals ADD COLUMN event TEXT DEFAULT ''")
+    ecols = {r[1] for r in c.execute("PRAGMA table_info(edges)").fetchall()}
+    if ecols and "confidence" not in ecols:
+        # ALTER ADD COLUMN needs constant defaults, so created_at is backfilled after
+        c.execute("ALTER TABLE edges ADD COLUMN confidence REAL DEFAULT 1.0")
+        c.execute("ALTER TABLE edges ADD COLUMN is_inferred INTEGER DEFAULT 0")
+        c.execute("ALTER TABLE edges ADD COLUMN created_at TEXT")
+        c.execute("UPDATE edges SET created_at=datetime('now') WHERE created_at IS NULL")
     if "folder_id" in fcols and "files_old" in tables:
         # rebuild interrupted after the row copy (or before it): finish the copy for
         # any ids still missing, then drop. Leaving rows stranded here is how a real

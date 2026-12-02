@@ -46,5 +46,8 @@ desktop.ini
 tmp/
 *.tmp
 
+# --- Docs build output (make docs) ---
+docs/_build/
+
 # --- Docker ---
 # (compose mounts ./papers read-only; it IS part of the repo as a demo corpus)

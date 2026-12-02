@@ -54,11 +54,10 @@ export default function Search() {
       <div className="chips">
         {allTags.map((t) => (
           <TagChip key={t.name} name={t.name} title={t.description}
-            onClick={() => toggle(t.name)} />
+            on={sel.includes(t.name)} onClick={() => toggle(t.name)} />
         ))}
         {sel.length > 0 && <span className="dim">selected: {sel.join(', ')} <button className="btn link" onClick={() => setSel([])}>clear</button></span>}
       </div>
-      {sel.map((t) => <span key={t} className="chip chip-on">{t}</span>)}
       {err && <p className="err">{err}</p>}
       <div className="cards">
         {results?.map((r, i) => (

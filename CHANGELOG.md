@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Wikilinks in note bodies (`[[Exact Title]]`) open the right note again. They were rendered
+  as `/notes/<Title>` while routes expect slugs, so every "Related" / "Part of" link 404'd.
+  Titles resolve through the note list; a link to a title that has no note yet renders as
+  plain text instead of a dead link.
+- The UI is published on both `127.0.0.1:8000` and the tailnet bind (`BRAIN_BIND`, default
+  `100.92.15.11:8000`) again — a compose change had left only loopback, so tailnet browsers
+  rendered a stale cached shell while every API call failed with "Failed to fetch".
+  `index.html` now sends `Cache-Control: no-cache`, so a redeploy can never strand a browser
+  on the previous bundle.
 - Backup no longer silently drops data: it now includes the `uploads/` originals and a
   `folders.json` registry snapshot — a restore used to lose every uploaded document and all
   folder registrations.
@@ -36,6 +45,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Past chats are back: the Chat page can reopen any saved session (`/chat/sessions` existed
+  and stored every turn, but no UI could ever read it back).
+- File organization has a UI at last (Files page → **Organize**): ask the model for an
+  organized folder per unorganized file, review each proposal, then apply (copies into the
+  project's `organized/` tree, sources untouched) or reject. The entire `/organize/*` API was
+  backend-only — invisible to users.
+- Every job progress bar has a **cancel** button (`/jobs/{id}/cancel` was unreachable, so a
+  150-call retag could not be stopped).
+- The Map empty state has a real **run consolidation** button — the old text told users to
+  "run consolidation from the jobs" in Settings, where no such control existed.
+- Closed-loop graph evolution (community blueprint): multi-hop traversal — MCP `find_path` /
+  `expand_neighborhood` and `GET /api/notes/{slug}/path|/neighborhood` (shortest chain of
+  relations between two notes, subgraph as Markdown triplets); typed relation triples with
+  self-composing snake_case predicates extracted after each drill (`ingest/triples.py`);
+  edge provenance columns (`confidence`, `is_inferred`, `created_at`); an opt-in MCP write
+  tool `commit_memory` (`BRAIN_MCP_WRITES=1`) that commits conversation facts as asserted
+  notes/edges with corroboration and audit; and a daily consolidation pass
+  (`POST /api/graph/consolidate`) — label-propagation communities with LLM summaries
+  (MCP `list_communities`, `communities` block in the domain map) plus Adamic-Adar link
+  prediction whose inferred edges are flagged `is_inferred` and rewritten wholesale.
 - Sphinx documentation site (`docs/`): tutorial (papers → literature review), architecture,
   self-evolution and measured efficiency notes, plus a generated API reference — `make docs`;
   CI builds it warnings-as-errors and deploys it to GitHub Pages on main.
@@ -71,6 +100,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BRAIN_USER` env.
 
 ### Changed
+- Controls that respond to clicks now respond to the keyboard too: search tag filters are
+  real toggle buttons (Enter/Space, `aria-pressed`), file-tree folders expand/collapse with
+  Enter/Space, and audit rows expand through a real button instead of the row alone.
+- File actions clear the previous error before running, so a fixed problem does not keep its
+  stale red banner.
+- Search tag filters show their selected state on the tag chips themselves (the duplicate
+  chip row is gone), and "find path" on the Map page starts with both notes pre-picked so the
+  button works before any selection.
+- The force-directed graph view is gone — it degenerated into an unreadable hairball (42
+  nodes, 275 links). The new **Map** page (`/map`, old `/graph` links redirect) answers "what
+  is near what and why" with four readable views instead: **Communities** (LLM cluster
+  summaries with member notes and typed relations like `contradicts`/`cites`/`depends_on`),
+  **Neighborhood** (typed relation sentences with evidence quotes + a find-path tool between
+  two notes), **Outline** (collapsible document → idea tree with summaries), and **Local
+  graph** (a deterministic radial ego network of the selected note, click to re-center —
+  capped at the 24 nearest notes). Drops the `react-force-graph-2d` dependency and the dead
+  "graph layout" setting; all views are served by existing endpoints.
 - Resource-efficiency pass (bench-backed, see `docs/performance.rst`): SQLite `mmap 256MB` +
   `temp_store=MEMORY` (~27% faster hot graph queries than defaults), route-level frontend
   code splitting (426KB → 186KB initial bundle; the 210KB force-graph lib loads only on the
@@ -96,6 +142,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still honored as a fallback.
 - Files are keyed `(folder_id, path)` — the same filename can live in two folders.
 - Settings are per user (per-user `config.toml` over the shared `/data/config.toml`).
+
+### Removed
+- The `graph_layout` setting (`force`/`timeline`) — it arranged the force-directed graph this
+  Map page replaced, so it had no UI and no effect left. It is gone from `config.toml`
+  handling, the settings API contract and the README.
+- Dead CSS from the removed force-graph page (slider, tag-bar, members styles) and the
+  now-untracked `docs/_build/` Sphinx output (build artifacts of `make docs`, no longer
+  committed to git).
 
 ## [0.1.0] - 2026-11-07
 

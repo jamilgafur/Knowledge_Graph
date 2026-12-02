@@ -4,7 +4,7 @@ import { api, getProject, setProject, Project } from './api';
 
 // Routes are lazy: each page ships as its own chunk and the first paint only loads
 // the shell + the active page instead of all ten.
-const Graph = lazy(() => import('./pages/Graph'));
+const MapPage = lazy(() => import('./pages/Map'));
 const Review = lazy(() => import('./pages/Review'));
 const Notes = lazy(() => import('./pages/Notes'));
 const NoteDetail = lazy(() => import('./pages/NoteDetail'));
@@ -15,16 +15,32 @@ const Files = lazy(() => import('./pages/Files'));
 const Audit = lazy(() => import('./pages/Audit'));
 const Settings = lazy(() => import('./pages/Settings'));
 
-const LINKS: [string, string][] = [
-  ['/graph', 'Graph'],
-  ['/review', '🔥 Review'],
-  ['/notes', 'Notes'],
-  ['/search', 'Search'],
-  ['/chat', 'Chat'],
-  ['/tags', 'Tags'],
-  ['/files', 'Files'],
-  ['/audit', 'Audit'],
-  ['/settings', 'Settings'],
+// Sidebar nav: grouped, with a small stroke icon per page (paths drawn on a 16x16 grid).
+const NAV: { label: string; links: [string, string, string][] }[] = [
+  {
+    label: 'Explore',
+    links: [
+      ['/map', 'Map', 'M8 2.5v3M4 5.5h8M4 5.5v2h8v-2M2.5 9.5h3v2h-3zM6.5 9.5h3v2h-3zM10.5 9.5h3v2h-3zM4 7.5v2M8 7.5v2M12 7.5v2'],
+      ['/review', 'Review', 'M9.2 1.6 3.6 8.8H7l-.9 5.6 5.9-7.4H8.3z'],
+      ['/notes', 'Notes', 'M4 2.2h4.8L12 5.4v8.4H4zM8.8 2.4v3.2h3.2M6 8.6h4M6 11.2h4'],
+      ['/search', 'Search', 'M2.8 7.2a4.4 4.4 0 1 0 8.8 0 4.4 4.4 0 0 0-8.8 0M10.4 10.4 13.6 13.6'],
+      ['/chat', 'Chat', 'M2.5 3.5h11v7.5H6.8L3.7 13.4V11H2.5zM5 7.2h6'],
+    ],
+  },
+  {
+    label: 'Library',
+    links: [
+      ['/tags', 'Tags', 'M2.5 2.8h4.6l6.4 6.4-4.6 4.6-6.4-6.4zM5.6 5.6a.9 .9 0 1 0 1.8 0 .9 .9 0 1 0 -1.8 0'],
+      ['/files', 'Files', 'M2 3.8h4.2l1.6 2.2H14v7.4H2z'],
+    ],
+  },
+  {
+    label: 'System',
+    links: [
+      ['/audit', 'Audit', 'M8 1.8 13.2 4v3.9c0 3-2.2 5.2-5.2 6.3-3-1.1-5.2-3.3-5.2-6.3V4zM5.9 8.1 7.4 9.6 10.3 6.7'],
+      ['/settings', 'Settings', 'M2.5 4.5h11M2.5 8h11M2.5 11.5h11M5.5 3.2v2.6M10.5 6.7v2.6M7 10.2v2.6'],
+    ],
+  },
 ];
 
 export default function App() {
@@ -55,7 +71,7 @@ export default function App() {
     <div className="layout">
       <aside className="side">
         <div className="brand">
-          <NavLink to="/graph">◈ second brain</NavLink>
+          <NavLink to="/map"><span className="brand-mark">◈</span><span>second brain</span></NavLink>
           <span className={`dot ${ok === null ? '' : ok ? 'ok' : 'bad'}`} title={ok === false ? 'API unreachable' : 'API healthy'} />
         </div>
         <div className="userpick">
@@ -65,16 +81,25 @@ export default function App() {
           </select>
         </div>
         <nav>
-          {LINKS.map(([to, label]) => (
-            <NavLink key={to} to={to} className={({ isActive }) => (isActive ? 'active' : '')}>{label}</NavLink>
+          {NAV.map((g) => (
+            <div key={g.label}>
+              <div className="nav-label">{g.label}</div>
+              {g.links.map(([to, label, icon]) => (
+                <NavLink key={to} to={to} className={({ isActive }) => (isActive ? 'active' : '')}>
+                  <svg className="nav-ic" viewBox="0 0 16 16" aria-hidden="true"><path d={icon} /></svg>
+                  {label}
+                </NavLink>
+              ))}
+            </div>
           ))}
         </nav>
       </aside>
       <main className="main">
         <Suspense fallback={<p className="dim">loading…</p>}>
           <Routes>
-            <Route path="/" element={<Navigate to="/graph" replace />} />
-            <Route path="/graph" element={<Graph />} />
+            <Route path="/" element={<Navigate to="/map" replace />} />
+            <Route path="/map" element={<MapPage />} />
+            <Route path="/graph" element={<Navigate to="/map" replace />} />
             <Route path="/review" element={<Review />} />
             <Route path="/notes" element={<Notes />} />
             <Route path="/notes/:slug" element={<NoteDetail />} />

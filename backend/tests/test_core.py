@@ -454,7 +454,7 @@ except ValueError:
     _badkind = True
 check("unknown signal kinds are rejected", _badkind)
 
-# --- timeline dates + graph layout setting ---
+# --- timeline dates ---
 from app.ingest.extractors import _norm_date, doc_date  # noqa: E402
 
 check("pdf D: date normalized", _norm_date("D:20170606123456+02'00'") == "2017-06-06")
@@ -465,16 +465,12 @@ check(
     doc_date('{"created": "D:20170606"}', 1700000000.0, "2026-01-01 00:00:00") == "2017-06-06",
 )
 check("created_at fallback for date", doc_date("{}", 0, "2026-01-01 00:00:00") == "2026-01-01")
-config.patch({"graph_layout": "timeline"})
-check("timeline layout accepted", config.get()["graph_layout"] == "timeline")
-bad_layout = True
+bad_key = True
 try:
-    config.patch({"graph_layout": "spiral"})
+    config.patch({"no_such_setting": 1})
 except ValueError:
-    bad_layout = False
-check("junk layout rejected", bad_layout is False)
-check("rejected layout not persisted", config.get()["graph_layout"] == "timeline")
-config.patch({"graph_layout": "force"})
+    bad_key = False
+check("unknown setting rejected", bad_key is False)
 
 # --- breakdown parts carry their facet kind ---
 _p = parse_ideas('[{"title":"T","kind":"related-work","summary":"s"},{"title":"U","summary":"s"}]')
@@ -484,5 +480,193 @@ check(
     "multi-facet kind collapses to the first",
     parse_ideas('[{"title":"T","kind":"idea | claim | method","summary":"s"}]')[0]["kind"] == "idea",
 )
+
+# --- edge provenance: confidence / is_inferred / created_at (new installs) ---
+_ecols = {r[1] for r in db.q("PRAGMA table_info(edges)")}
+check("edges carry provenance columns", {"confidence", "is_inferred", "created_at"} <= _ecols)
+_tn = db.one("SELECT id FROM notes WHERE slug='tnote'")["id"]
+db.run(
+    "INSERT INTO edges(src_note, dst_note, kind, confidence, is_inferred) VALUES (?,?,?,0.5,1)",
+    (_tn, _tn, "probe"),
+)
+_probe = db.one("SELECT confidence, is_inferred, created_at FROM edges WHERE kind='probe'")
+check("edge provenance defaults land", _probe["confidence"] == 0.5 and _probe["is_inferred"] == 1)
+check("edge created_at backfilled", bool(_probe["created_at"]))
+
+# --- migration adds the provenance columns to a pre-upgrade edges table ---
+identity.create_user("dave")
+db.init()
+identity.current_user.set("dave")
+with db.conn() as c:
+    c.executescript("""
+        DROP TABLE edges;
+        CREATE TABLE edges (
+          src_note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+          dst_note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL, weight REAL DEFAULT 1.0, evidence TEXT DEFAULT '',
+          PRIMARY KEY (src_note, dst_note, kind));
+        INSERT INTO notes(slug, title) VALUES ('d1', 'D1'), ('d2', 'D2');
+        INSERT INTO edges(src_note, dst_note, kind) VALUES (1, 2, 'semantic');
+    """)
+db._init_current()
+_mig = db.one("SELECT confidence, is_inferred, created_at FROM edges WHERE kind='semantic'")
+check("migrated edge gets defaults", _mig["confidence"] == 1.0 and _mig["is_inferred"] == 0)
+check("migrated created_at backfilled", bool(_mig["created_at"]))
+identity.current_user.set("default")
+
+# --- typed relation triples: predicates normalize + parse + resolve ---
+from app.ingest.triples import normalize_predicate, parse_triples, resolve_triples  # noqa: E402
+
+check("predicate normalized to snake_case", normalize_predicate("Causes Of Failure!") == "causes_of_failure")
+check("predicate cap at 40", len(normalize_predicate("x_" * 50)) <= 40)
+check("predicate empty -> dropped", normalize_predicate("!!!") == "")
+check(
+    "null-ish predicates are not relations",
+    all(normalize_predicate(p) == "" for p in ("null", "None", "no relation")),
+)
+_tt = parse_triples(
+    'junk [{"subject":"A","predicate":"Causes","object":"B","quote":"q","confidence":1.5}] tail'
+)
+check(
+    "triple parses + clamps confidence",
+    len(_tt) == 1 and _tt[0]["predicate"] == "causes" and _tt[0]["confidence"] == 1.0,
+)
+check(
+    "triple without predicate dropped", parse_triples('[{"subject":"A","predicate":"","object":"B"}]') == []
+)
+check("triple garbage rejected", parse_triples("not json") == [])
+check(
+    "triples capped",
+    len(
+        parse_triples("[" + ",".join('{"subject":"A","predicate":"p","object":"B"}' for _ in range(20)) + "]")
+    )
+    == 12,
+)
+_rt = resolve_triples(
+    [
+        {"subject": "A", "predicate": "p", "object": "B"},
+        {"subject": "A", "predicate": "p", "object": "A"},
+        {"subject": "A", "predicate": "p", "object": "C"},
+        {"subject": "a", "predicate": "p", "object": "b"},
+    ],
+    {"a": 1, "b": 2},
+)
+check(
+    "dangling + self-loop + dup triple dropped", len(_rt) == 1 and _rt[0]["src"] == 1 and _rt[0]["dst"] == 2
+)
+
+# --- multi-hop traversal: fewest hops win, links break ties ---
+from app.ingest.linker import find_path, neighborhood, path_in  # noqa: E402
+
+check(
+    "path prefers fewer hops",
+    [s[0] for s in path_in([(1, 2, "a", 1.0), (2, 3, "b", 0.1), (1, 3, "c", 0.9)], 1, 3)] == [1, 3],
+)
+check(
+    "equal hops -> stronger links win",
+    [s[0] for s in path_in([(1, 2, "a", 0.9), (2, 3, "b", 0.9), (1, 4, "c", 0.1), (4, 3, "d", 0.1)], 1, 3)]
+    == [1, 2, 3],
+)
+check("unconnected -> None", path_in([(1, 2, "a", 1.0)], 1, 9) is None)
+check("max_hops respected", path_in([(1, 2, "a", 1.0), (2, 3, "b", 1.0)], 1, 3, max_hops=1) is None)
+check("src == dst -> trivial path", path_in([], 5, 5) == [(5, None, None)])
+for _s, _t in (("px", "PX"), ("py", "PY"), ("pz", "PZ")):
+    db.run("INSERT INTO notes(slug, title) VALUES (?, ?)", (_s, _t))
+_pids = {r["slug"]: r["id"] for r in db.q("SELECT id, slug FROM notes WHERE slug LIKE 'p_'")}
+db.run(
+    "INSERT INTO edges(src_note, dst_note, kind, weight) VALUES (?,?,?,1.0)",
+    (_pids["px"], _pids["py"], "wikilink"),
+)
+db.run(
+    "INSERT INTO edges(src_note, dst_note, kind, weight) VALUES (?,?,?,1.0)",
+    (_pids["py"], _pids["pz"], "causes"),
+)
+# same pair, two kinds: the filtered-out kind must not leak into the triplet output even
+# when both of its endpoints are in range via the allowed kind
+db.run(
+    "INSERT INTO edges(src_note, dst_note, kind, weight) VALUES (?,?,?,1.0)",
+    (_pids["px"], _pids["py"], "causes"),
+)
+_fp = find_path(_pids["px"], _pids["pz"])
+check(
+    "find_path walks the chain", _fp["hops"] == 2 and [s["slug"] for s in _fp["steps"]] == ["px", "py", "pz"]
+)
+check("path step names its relation", _fp["steps"][2]["via"] == "causes")
+check("path yields no internal ids", all("id" not in s for s in _fp["steps"]))
+_nb = neighborhood(_pids["py"], hops=1, kinds=["causes"])
+check("neighborhood filters relations", "causes" in _nb["triplets"] and "wikilink" not in _nb["triplets"])
+check("neighborhood formats triplets", "PY —[causes 1.00]→ PZ" in _nb["triplets"])
+check("neighborhood node list has hops", {n["slug"] for n in _nb["nodes"]} == {"px", "py", "pz"})
+
+# --- community detection + link prediction cores ---
+from app.consolidate import adamic_adar, detect_communities  # noqa: E402
+
+_comms = detect_communities([(1, 2, 1.0), (2, 3, 1.0), (3, 1, 1.0), (4, 5, 1.0)])
+check("triangle clusters together", _comms[1] == _comms[2] == _comms[3])
+check("separate component separate cluster", _comms[4] == _comms[5] and _comms[4] != _comms[1])
+check("isolated node maps to itself", detect_communities([(1, 2, 1.0)]).get(9, 9) == 9)
+_cand = adamic_adar([(1, 2, 1.0), (1, 3, 1.0), (1, 4, 1.0)])
+check("aa proposes missing links", {(_c[0], _c[1]) for _c in _cand} == {(2, 3), (2, 4), (3, 4)})
+check("aa skips existing edges", all((_c[0], _c[1]) not in ((1, 2), (1, 3), (1, 4)) for _c in _cand))
+check("aa empty graph -> no candidates", adamic_adar([]) == [])
+
+# --- commit_memory: gated MCP write path ---
+import asyncio  # noqa: E402
+
+import app.ingest.notes as _notesmod  # noqa: E402
+from app.mcp_server import call_tool, writes_enabled  # noqa: E402
+
+
+async def _fake_embed(texts, **kw):
+    """Offline stub: CI has sqlite-vec but no ollama; asserted notes still get a vector."""
+    return [[0.0] * 768 for _ in texts]
+
+
+_notesmod.embed = _fake_embed  # never hit ollama from the unit gate
+
+check("writes disabled by default", writes_enabled() is False)
+_gate = asyncio.run(
+    call_tool("commit_memory", {"subject": "A", "predicate": "p", "object": "B", "source": "s"})
+)
+check("commit_memory refuses when disabled", "disabled" in _gate)
+os.environ["BRAIN_MCP_WRITES"] = "1"
+_cm = json.loads(
+    asyncio.run(
+        call_tool(
+            "commit_memory",
+            {"subject": "Espresso", "predicate": "Pairs With!", "object": "Croissant", "source": "chat"},
+        )
+    )
+)
+check(
+    "commit creates asserted notes",
+    _cm["committed"] is True and _cm["created_notes"] == ["Espresso", "Croissant"],
+)
+_cm_edge = db.one("SELECT confidence, is_inferred FROM edges WHERE kind='pairs_with'")
+check("committed edge lands as asserted", _cm_edge["confidence"] == 0.5 and _cm_edge["is_inferred"] == 0)
+check(
+    "asserted notes stay out of doc/idea views",
+    db.one("SELECT level, kind FROM notes WHERE slug='espresso'")["level"] == 2,
+)
+asyncio.run(
+    call_tool(
+        "commit_memory",
+        {"subject": "espresso", "predicate": "pairs_with", "object": "croissant", "source": "chat"},
+    )
+)
+check(
+    "re-commit corroborates",
+    db.one("SELECT confidence FROM edges WHERE kind='pairs_with'")["confidence"] == 0.6,
+)
+check(
+    "self-relation rejected",
+    "same note"
+    in asyncio.run(
+        call_tool(
+            "commit_memory", {"subject": "Espresso", "predicate": "x", "object": "espresso", "source": "s"}
+        )
+    ),
+)
+del os.environ["BRAIN_MCP_WRITES"]
 
 print(f"\n{ok} checks passed")

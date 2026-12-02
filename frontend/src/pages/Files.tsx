@@ -1,6 +1,9 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, FileEntry, fmtSize, Folder, uploadFile } from '../api';
+import {
+  api, FileEntry, fmtSize, Folder, organizeApply, organizeProposals, organizePropose,
+  organizeReject, OrganizeProposal, uploadFile,
+} from '../api';
 import JobProgress from '../components/JobProgress';
 
 interface TNode { name: string; kids: Map<string, TNode>; file?: FileEntry }
@@ -49,7 +52,18 @@ function Node({ node, path, depth, collapsed, toggle, onReindex, jobs }: {
                   <button className="btn" onClick={() => onReindex(k.file!)} disabled={!!jobs[`${k.file!.folder_id}:${k.file!.path}`]}>reindex</button>
                 </>
               ) : (
-                <span className="fname dir" onClick={() => toggle(p)}>{isCollapsed ? '▸' : '▾'} {k.name}</span>
+                <span
+                  className="fname dir"
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggle(p)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(p); }
+                  }}
+                >
+                  {isCollapsed ? '▸' : '▾'} {k.name}
+                </span>
               )}
             </div>
             {k.file && jobs[`${k.file.folder_id}:${k.file.path}`] && (
@@ -78,6 +92,9 @@ export default function Files() {
   const [jobs, setJobs] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [uploads, setUploads] = useState<Record<string, string>>({});
+  const [proposals, setProposals] = useState<OrganizeProposal[]>([]);
+  const [orgBusy, setOrgBusy] = useState(false);
+  const [orgJob, setOrgJob] = useState('');
 
   const load = useCallback(() => {
     api.get<FileEntry[]>(`/files${folder ? `?folder_id=${folder}` : ''}`).then(setFiles).catch((e) => setErr(String(e)));
@@ -85,7 +102,11 @@ export default function Files() {
       .then((g) => setDups(new Set(g.map((d) => d.sha256))))
       .catch(() => {});
   }, [folder]);
+  const loadProposals = useCallback(() => {
+    organizeProposals().then(setProposals).catch(() => {});
+  }, []);
   useEffect(load, [load]);
+  useEffect(loadProposals, [loadProposals]);
   useEffect(() => { api.get<Folder[]>('/folders').then(setFolders).catch(() => {}); }, []);
 
   const shown = useMemo(
@@ -98,10 +119,12 @@ export default function Files() {
   );
 
   const scan = async () => {
+    setErr('');
     const r = await api.post<{ job_id: string }>('/scan').catch((e) => { setErr(String(e)); return null; });
     if (r) setScanJob(r.job_id);
   };
   const reindex = async (f: FileEntry) => {
+    setErr('');
     const r = await api.post<{ job_id: string }>('/files/reindex', { path: f.path, folder_id: f.folder_id })
       .catch((e) => { setErr(String(e)); return null; });
     if (r) setJobs((j) => ({ ...j, [`${f.folder_id}:${f.path}`]: r.job_id }));
@@ -109,6 +132,7 @@ export default function Files() {
   const upload = async (e: ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? []);
     e.target.value = '';
+    setErr('');
     for (const f of picked) {
       try {
         const r = await uploadFile(f);
@@ -118,6 +142,28 @@ export default function Files() {
       }
     }
     load();
+  };
+  const suggest = async () => {
+    setErr('');
+    setOrgBusy(true);
+    try {
+      await organizePropose();
+      loadProposals();
+    } catch (ex) {
+      setErr(String(ex));
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+  const applyOrg = async (ids: number[]) => {
+    setErr('');
+    const r = await organizeApply(ids).catch((e) => { setErr(String(e)); return null; });
+    if (r) setOrgJob(r.job_id);
+  };
+  const rejectOrg = async (id: number) => {
+    setErr('');
+    await organizeReject(id).catch((e) => setErr(String(e)));
+    loadProposals();
   };
   const toggle = (p: string) =>
     setCollapsed((c) => { const n = new Set(c); if (n.has(p)) n.delete(p); else n.add(p); return n; });
@@ -154,6 +200,34 @@ export default function Files() {
         {!!shown.length && <Node node={tree} path="" depth={0} collapsed={collapsed} toggle={toggle} onReindex={reindex} jobs={jobs} />}
         {!shown.length && <p className="dim">No files reported yet — run a scan.</p>}
       </div>
+
+      <section className="panel">
+        <h3>Organize</h3>
+        <p className="dim small">
+          Let the model suggest an organized folder for each unorganized file. Applying copies
+          the files into this project's organized/ tree — the sources are never touched.
+        </p>
+        <div className="bar-row">
+          <button className="btn" onClick={suggest} disabled={orgBusy}>
+            {orgBusy ? 'suggesting… (one LLM call per file)' : 'suggest folders'}
+          </button>
+          {!!proposals.length && (
+            <button className="btn primary" onClick={() => applyOrg([])}>apply all ({proposals.length})</button>
+          )}
+          {orgJob && <JobProgress jobId={orgJob} onDone={() => { setOrgJob(''); loadProposals(); }} />}
+        </div>
+        {proposals.map((p) => (
+          <div className="rel" key={p.id}>
+            <span className="mono small break">{p.src_path}</span>
+            <span className="dim">→</span>
+            <span className="mono small">{p.dst_path}</span>
+            <span className="dim small grow">{p.rationale}</span>
+            <button className="btn" onClick={() => applyOrg([p.id])}>apply</button>
+            <button className="btn danger" onClick={() => rejectOrg(p.id)}>reject</button>
+          </div>
+        ))}
+        {!proposals.length && <p className="dim small">No pending proposals.</p>}
+      </section>
     </div>
   );
 }

@@ -1,6 +1,6 @@
-import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react';
+import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, ChatResponse, Citation } from '../api';
+import { api, chatSession, chatSessions, ChatResponse, ChatSession, Citation } from '../api';
 
 interface Msg { role: 'user' | 'assistant'; content: string; citations?: Citation[] }
 
@@ -44,10 +44,26 @@ function Answer({ text, cites, open, onToggle }: { text: string; cites: Citation
 export default function Chat() {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [session, setSession] = useState<string | undefined>();
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<{ i: number; n: number } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
+
+  const loadSessions = useCallback(() => {
+    chatSessions().then(setSessions).catch(() => {});
+  }, []);
+  useEffect(() => { loadSessions(); }, [loadSessions]);
+
+  const openSession = async (sid: string) => {
+    if (!sid) return;
+    try {
+      const r = await chatSession(sid);
+      setSession(r.id);
+      setMsgs(r.messages.map((m) => ({ role: m.role, content: m.content, citations: m.citations })));
+      setOpen(null);
+    } catch { /* keep the current chat on a failed load */ }
+  };
 
   useEffect(() => {
     const el = logRef.current;
@@ -65,6 +81,7 @@ export default function Chat() {
       const r = await api.post<ChatResponse>('/chat', { ...(session ? { session_id: session } : {}), message: text });
       setSession(r.session_id);
       setMsgs((ms) => [...ms, { role: 'assistant', content: r.answer, citations: r.citations }]);
+      loadSessions();
     } catch (er) {
       setMsgs((ms) => [...ms, { role: 'assistant', content: `⚠ ${String(er)}` }]);
     } finally {
@@ -77,6 +94,14 @@ export default function Chat() {
       <div className="bar-row">
         <h1>Chat</h1>
         {session && <span className="dim mono small">session {session.slice(0, 8)}</span>}
+        <select value="" onChange={(e) => openSession(e.target.value)} title="reopen a past chat">
+          <option value="">past chats…</option>
+          {sessions.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.last_at.slice(5, 16)} · {s.messages} message{s.messages === 1 ? '' : 's'}
+            </option>
+          ))}
+        </select>
         {session && <button className="btn" onClick={() => { setSession(undefined); setMsgs([]); setOpen(null); }}>new chat</button>}
       </div>
       <div className="chat-log" ref={logRef}>

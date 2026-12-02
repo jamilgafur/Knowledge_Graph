@@ -96,13 +96,6 @@ export default function Settings() {
           <input type="number" step="1" min="0" value={s.scan_interval_sec}
             onChange={(e) => setS({ ...s, scan_interval_sec: num(e.target.value) })} />
         </label>
-        <label>graph layout
-          <select value={s.graph_layout}
-            onChange={(e) => setS({ ...s, graph_layout: e.target.value as S['graph_layout'] })}>
-            <option value="force">force (default)</option>
-            <option value="timeline">timeline (chronological)</option>
-          </select>
-        </label>
         <button className="btn primary" type="submit">save</button>
       </form>
     </div>

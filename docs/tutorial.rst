@@ -68,13 +68,12 @@ The one-call orientation is ``GET /api/domain`` (or the MCP tool
 It answers, without any LLM call: which documents exist and when they are from,
 how the corpus breaks down by facet, what the key ideas are, which documents are
 connected to which (with the quotes and pages that prove it), and the tag
-vocabulary. In the UI, the *Graph* page shows the same corpus with:
+vocabulary. In the UI, the *Map* page shows the same corpus with:
 
-- **detail stops** — Overview → Notes → Detailed (facets)
-- **layouts** — force-directed or a chronological timeline (Settings →
-  ``graph_layout``; older to the left)
-- **physics controls** — repulsion, attraction, link distance, gravity, motion
-  decay (the ⚙ physics panel)
+- **Communities** — cluster summaries with member notes and typed relations
+- **Neighborhood** — typed relation sentences with evidence quotes + find-path
+- **Outline** — a collapsible document → idea tree with summaries
+- **Local graph** — a radial ego network per note (click to re-center)
 
 Step 4 — find the connections (the lit-review engine)
 -----------------------------------------------------

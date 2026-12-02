@@ -48,14 +48,13 @@ Frontend
 --------
 
 Route-level code splitting (``React.lazy``): the first paint loads the shell plus
-the active page, and the force-graph library ships only on the Graph page.
+the active page; every page ships as its own small chunk.
 
 ===================================  ===========  ==============
 bundle (production, vite)            before        after
 ===================================  ===========  ==============
 initial shell JS                      426 KB       186 KB
-per-page chunks                       (none)       0.3–6 KB
-force-graph lib                       in shell     210 KB, Graph page only
+per-page chunks                       (none)       0.3–7 KB
 ===================================  ===========  ==============
 
 Container

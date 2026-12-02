@@ -75,7 +75,9 @@ def _hydrate(
         f"SELECT c.id AS chunk_id, c.text, c.page, n.slug AS note_slug, n.title,"
         f" f.path, f.type FROM chunks c"
         f" JOIN files f ON f.id=c.file_id"
-        f" LEFT JOIN notes n ON n.file_id=c.file_id AND n.stale=0"
+        # level=0 only: a chunk hit is one row per chunk — drilled children share the file_id
+        # and would multiply every hit (and every RAG context block)
+        f" LEFT JOIN notes n ON n.file_id=c.file_id AND n.stale=0 AND n.level=0"
         f" WHERE c.id IN ({marks})"
         f" AND f.status='indexed'"  # stale/failed sources must not surface as citations
     )
