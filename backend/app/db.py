@@ -136,6 +136,13 @@ def _migrate(c: sqlite3.Connection) -> None:
     if "kind" not in cols:
         c.execute("ALTER TABLE notes ADD COLUMN kind TEXT DEFAULT ''")
     fcols = {r[1] for r in c.execute("PRAGMA table_info(files)").fetchall()}
+    ccols = {r[1] for r in c.execute("PRAGMA table_info(chunks)").fetchall()}
+    if ccols and "parent_id" not in ccols:
+        # parent/child chunks: existing rows are context parents (children get added by the
+        # rechunk job the watcher queues on a chunking-sig mismatch)
+        c.execute("ALTER TABLE chunks ADD COLUMN parent_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE")
+    if ccols:
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chunks_parent ON chunks(parent_id)")
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "signals" in tables and "event" not in {
         r[1] for r in c.execute("PRAGMA table_info(signals)").fetchall()

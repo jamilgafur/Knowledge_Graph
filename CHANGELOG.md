@@ -52,6 +52,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Parent/child chunks (ragflow's small-to-big retrieval): documents tile into context
+  parents, each parent into sentence-boundary children (`child_chars`, default 500).
+  Children carry the vectors + FTS rows and match precisely; `search(expand=True)` swaps a
+  hit's text for its parent passage so the LLM reads the whole context block (chat does),
+  while snippets/citations stay at the child. Results are deduped to one hit per parent —
+  sibling children can't crowd the top-k with copies of the same block. Existing databases
+  heal themselves: the watcher sees the chunking signature drift and queues one `rechunk`
+  job that re-derives children from stored parent text (no re-extraction, no LLM calls).
+  Chat context is additionally capped at 12k chars so expanded passages can't eat the
+  model window.
 - Retrieval eval harness (`make eval`): labeled (query → expected text) pairs scored as
   hit@1/3/5 + MRR, an off-topic leakage rate (does the relevance floor inject nothing?), and
   `--probe` reporting the top-hit cosine boundary between on-topic and off-topic queries.

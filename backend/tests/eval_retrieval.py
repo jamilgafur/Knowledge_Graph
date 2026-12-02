@@ -21,12 +21,13 @@ from pathlib import Path
 os.environ.setdefault("BRAIN_DATA_DIR", "/data")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-HIT_KEYS = ("title", "snippet", "path", "note_slug")
+HIT_KEYS = ("title", "snippet", "path", "note_slug", "text")
 
 
 def ranks_for(results: list[dict], expects: list[str]) -> int:
     """1-based rank of the first hit matching any expected substring (case-insensitive over
-    title/snippet/path/note slug), 0 when nothing matched."""
+    title/snippet/path/note slug/the passage text), 0 when nothing matched. Grading includes
+    the expanded parent text because that is what reaches the LLM (small-to-big retrieval)."""
     for i, h in enumerate(results, 1):
         blob = " ".join(str(h.get(k) or "") for k in HIT_KEYS).lower()
         if any(e.lower() in blob for e in expects):
@@ -81,7 +82,8 @@ async def main(argv: list[str]) -> int:
 
     ranks, misses = [], []
     for lbl in on:
-        r = ranks_for(await search(lbl["query"], limit=10), lbl["expect"])
+        # expand=True: grade the parent passage chat would read, not just the child snippet
+        r = ranks_for(await search(lbl["query"], limit=10, expand=True), lbl["expect"])
         ranks.append(r)
         if not r:
             misses.append(lbl["query"])

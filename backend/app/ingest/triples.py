@@ -126,7 +126,9 @@ async def extract_and_store(slug: str) -> int:
     node_ids.update({c["title"].lower(): c["id"] for c in children})
     if len(node_ids) < 2:
         return 0  # one node: nothing to relate
-    chunks = db.q("SELECT text FROM chunks WHERE file_id=? ORDER BY seq", (note["file_id"],))
+    chunks = db.q(
+        "SELECT text FROM chunks WHERE file_id=? AND parent_id IS NULL ORDER BY seq", (note["file_id"],)
+    )  # parents tile the document; children duplicate it retrievably
     text = "\n\n".join(c["text"] for c in chunks) or (note["summary"] or "")
     nodes = "\n".join(
         [f"- {note['title']} (document)"] + [f"- {c['title']} ({c['kind'] or 'part'})" for c in children]

@@ -454,8 +454,11 @@ pl.embed = _re_embed
 asyncio.run(dispatch("reembed", {}, Job("smoke-reembed")))
 pl.embed = _real_embed
 if vec:
-    _gap = db.one("SELECT COUNT(*) AS n FROM chunks WHERE rowid NOT IN (SELECT rowid FROM vec_chunks)")["n"]
-    check("re-embed gives every chunk a vector", _gap == 0)
+    _gap = db.one(
+        "SELECT COUNT(*) AS n FROM chunks c WHERE rowid NOT IN (SELECT rowid FROM vec_chunks)"
+        " AND c.id NOT IN (SELECT parent_id FROM chunks WHERE parent_id IS NOT NULL)"
+    )["n"]
+    check("re-embed gives every retrievable unit a vector", _gap == 0)
 check(
     "re-embed records the embedding signature",
     db.one("SELECT value FROM embedding_meta WHERE key='sig'") is not None,
@@ -498,6 +501,43 @@ check(
     rv._fts("symptoms of vitamin d deficiency", 6) == [],
 )
 check("meaningful terms still match", rv._fts("band physics", 6) != [])
+
+# --- parent/child chunks: children retrieve, parents ship as expanded context ---
+db.run(f"INSERT INTO chunks(file_id, seq, text) VALUES (({_readme}), 95, 'raman parent')")
+_par_id = db.one("SELECT id FROM chunks WHERE text='raman parent'")["id"]
+db.run(
+    f"INSERT INTO chunks(file_id, seq, text, parent_id) VALUES (({_readme}), 95, 'raman child', ?)",
+    (_par_id,),
+)
+_chi_id = db.one("SELECT id FROM chunks WHERE text='raman child'")["id"]
+db.run(
+    f"INSERT INTO chunks(file_id, seq, text, parent_id) VALUES (({_readme}), 95, 'raman sibling', ?)",
+    (_par_id,),
+)
+_sib_id = db.one("SELECT id FROM chunks WHERE text='raman sibling'")["id"]
+if vec:
+    with db.conn() as c:
+        c.execute("INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)", (_chi_id, json.dumps(_near_v)))
+        c.execute("INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)", (_sib_id, json.dumps(_near_v)))
+
+
+async def _q_vec(texts, **kw):
+    return [[1.0, 0.0] + [0.0] * 766 for _ in texts]
+
+
+rv.embed = _q_vec
+_rows = asyncio.run(rv.search("raman child"))
+_rids = [r["chunk_id"] for r in _rows]
+check("children are retrievable", _chi_id in _rids)
+check("parents are not retrievable", _par_id not in _rids)
+check(
+    "siblings don't crowd the top-k (one hit per parent)",
+    len([i for i in _rids if i in (_chi_id, _sib_id)]) == 1,
+)
+_exp = asyncio.run(rv.search("raman child", expand=True))
+_chi_hit = next(r for r in _exp if r["chunk_id"] in (_chi_id, _sib_id))
+check("expand ships the parent text", _chi_hit["text"] == "raman parent")
+check("snippet stays the child", _chi_hit["snippet"] in ("raman child", "raman sibling"))
 
 # --- multimodal extraction: tables and equations must reach the index (RAG-Anything) ---
 # standalone fixtures outside the corpus: the graph checks above count exact edges

@@ -91,7 +91,10 @@ def rebuild_xdoc_edges() -> int:
         c.execute("DELETE FROM edges WHERE kind='xdoc'")
         for d in docs:
             seeds = c.execute(
-                "SELECT id, text, page FROM chunks WHERE file_id=? ORDER BY seq LIMIT ?",
+                # retrievable units only (children): parents carry no vectors to seed from
+                "SELECT id, text, page FROM chunks WHERE file_id=?"
+                " AND id NOT IN (SELECT parent_id FROM chunks WHERE parent_id IS NOT NULL)"
+                " ORDER BY seq LIMIT ?",
                 (d["file_id"], XDOC_SEED_CHUNKS),
             ).fetchall()
             for s in seeds:

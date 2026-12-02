@@ -39,7 +39,10 @@ CREATE TABLE IF NOT EXISTS chunks (
   heading_path TEXT DEFAULT '',
   text TEXT NOT NULL,
   page INTEGER,
-  offset_start INTEGER DEFAULT 0
+  offset_start INTEGER DEFAULT 0,
+  parent_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE  -- set on retrievable children:
+                                                            -- the pointed-at row is the
+                                                            -- context parent (not indexed)
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(

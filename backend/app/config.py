@@ -33,6 +33,10 @@ DEFAULTS = {
     "scan_interval_sec": 60,
     "chunk_chars": 2000,
     "chunk_overlap": 200,
+    # retrievable child size: parents tile the document, children tile the parent —
+    # search matches small precise units, chat reads the whole parent. Changing this
+    # auto-rechunks the index (see pipeline.rechunk_needed)
+    "child_chars": 500,
     "chat_top_k": 8,
     # frame budget: max files ingested per scan pass; remainder retried on the next scan
     "scan_batch_limit": 50,

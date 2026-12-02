@@ -709,6 +709,26 @@ _trunc = _table_md([["h"], ["1"], ["2"], ["3"]], max_rows=2)
 check("giant tables truncate with a marker", "more rows" in _trunc and "| 3 |" not in _trunc)
 check("empty table serializes to nothing", _table_md([]) == "")
 
+# --- parent/child chunking: children tile the parent at sentence bounds, offsets exact ---
+from app.ingest.chunker import subsplit  # noqa: E402
+
+_pc = "First sentence here. Second sentence follows! Third one? " + "Filler words go here. " * 20
+_kids = subsplit(_pc, child_chars=80)
+check("children split at sentence bounds", len(_kids) > 1)
+check(
+    "child offsets are exact into the parent",
+    all(_pc[o : o + len(t)] == t for o, t in _kids),
+)
+check(
+    "children tile the parent (only whitespace between them)",
+    all(_pc[o1 + len(t1) : o2].strip() == "" for (o1, t1), (o2, _) in zip(_kids, _kids[1:])),
+)
+check("small parent is its own child", subsplit("tiny text", 500) == [(0, "tiny text")])
+check(
+    "punctuation-free run stays whole (tables)",
+    subsplit("| a | b |\n|---|---|\n| 1 | 2 |", 10) == [(0, "| a | b |\n|---|---|\n| 1 | 2 |")],
+)
+
 # --- retrieval eval harness math (tests/eval_retrieval.py grades live ranking changes) ---
 from eval_retrieval import metrics, ranks_for  # noqa: E402
 
@@ -762,6 +782,35 @@ if db.vec_enabled():
     check(
         "re-embed stores the note vector",
         db.one("SELECT rowid FROM vec_notes WHERE rowid=(SELECT id FROM notes WHERE slug='n1')") is not None,
+    )
+
+# --- rechunk heals child granularity from stored parent text (no re-extraction, no LLM) ---
+db.run("INSERT INTO files(folder_id, path, sha256, mtime, size, type) VALUES (1, 'f.md', 'x', 0, 1, 'md')")
+_fid = db.one("SELECT id FROM files WHERE path='f.md'")["id"]
+_long = "".join(f"Sentence number {i} lives here. " for i in range(60))
+db.run("INSERT INTO chunks(file_id, seq, text) VALUES (?, 0, ?)", (_fid, _long))
+pl._write_sigs()
+check("fresh chunking signature needs no rechunk", pl.rechunk_needed() is False)
+db.run("DELETE FROM embedding_meta WHERE key='chunking_sig'")
+check("stale chunking signature needs a rechunk", pl.rechunk_needed() is True)
+pl.embed = _fake_embed
+try:
+    asyncio.run(pl.rechunk_all(_FakeJob()))
+finally:
+    pl.embed = _orig_embed
+_pc = db.q("SELECT id FROM chunks WHERE file_id=? AND parent_id IS NULL", (_fid,))
+_kc = db.q("SELECT id FROM chunks WHERE file_id=? AND parent_id IS NOT NULL", (_fid,))
+check("rechunk derives children from stored parent text", len(_kc) > 1 and len(_pc) == 1)
+check("rechunk settles the chunking drift", pl.rechunk_needed() is False)
+if db.vec_enabled():
+    check(
+        "only retrievable units carry vectors after rechunk",
+        db.one(
+            "SELECT COUNT(*) AS n FROM vec_chunks v JOIN chunks c ON c.id=v.rowid"
+            " WHERE c.file_id=? AND c.parent_id IS NULL",
+            (_fid,),
+        )["n"]
+        == 0,
     )
 identity.current_user.set("default")
 

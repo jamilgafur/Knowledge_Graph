@@ -71,7 +71,9 @@ async def drill_one(slug: str) -> dict:
         raise ValueError(f"unknown note: {slug}")
     if note["level"] != 0:
         raise ValueError("only top-level notes can be drilled (level must be 0)")
-    chunks = db.q("SELECT text FROM chunks WHERE file_id=? ORDER BY seq", (note["file_id"],))
+    chunks = db.q(
+        "SELECT text FROM chunks WHERE file_id=? AND parent_id IS NULL ORDER BY seq", (note["file_id"],)
+    )  # parents tile the document; children duplicate it retrievably
     text = "\n\n".join(c["text"] for c in chunks)
     if len(text) < 100:
         raise ValueError("not enough content to drill")

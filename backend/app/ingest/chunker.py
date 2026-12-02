@@ -6,6 +6,9 @@ import re
 
 _HEADING_RE = r"^(#{1,4}\s+.+|\d+(\.\d+)*\s+[A-Z].+|Abstract|Introduction|Conclusion|References)\s*$"
 HEADING = re.compile(_HEADING_RE, re.M)
+# sentence boundary: terminal punct + whitespace before a capital/digit/quote, never after a
+# digit ('2.1 Methods' and 'v1.2' are not sentences) — gretta's rule
+_SENT_END = re.compile(r"(?<![0-9])(?<=[.!?])\s+(?=[A-Z0-9\"'([])")
 
 
 def chunk_pages(pages: list[tuple[int, str]], chunk_chars: int = 2000, overlap: int = 200) -> list[dict]:
@@ -40,6 +43,26 @@ def chunk_text(text: str, chunk_chars: int = 2000, overlap: int = 200) -> list[d
                 break
             start += chunk_chars - overlap
     return out
+
+
+def subsplit(text: str, child_chars: int = 500) -> list[tuple[int, str]]:
+    """Split one parent chunk into (offset, text) children at sentence boundaries — the
+    retrievable units (ragflow parent/child). Children tile the parent with no gaps, offsets
+    are exact into the parent text, and punctuation-free stretches (tables) stay whole.
+    Pure."""
+    cuts = [0] + [m.end() for m in _SENT_END.finditer(text)] + [len(text)]
+    out: list[tuple[int, str]] = []
+    start = 0
+    for i in range(1, len(cuts)):
+        if cuts[i] - start > child_chars and cuts[i - 1] > start:
+            piece = text[start : cuts[i - 1]]
+            if piece.strip():
+                out.append((start + len(piece) - len(piece.lstrip()), piece.strip()))
+            start = cuts[i - 1]
+    tail = text[start:]
+    if tail.strip():
+        out.append((start + len(tail) - len(tail.lstrip()), tail.strip()))
+    return out or [(0, text.strip())]
 
 
 def _split_headings(text: str) -> list[tuple[str, str]]:

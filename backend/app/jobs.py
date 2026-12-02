@@ -73,11 +73,11 @@ def submit(kind: str, payload: dict | None = None) -> str:
         )
         if running:
             return running["id"]
-    if kind == "reembed":
-        # the watcher re-checks every beat; one re-embed at a time per user
+    if kind in ("reembed", "rechunk"):
+        # the watcher re-checks every beat; one index-wide rebuild at a time per user
         running = db.gone(
-            "SELECT id FROM jobs WHERE user_slug=? AND kind='reembed' AND status IN ('queued','running')",
-            (user,),
+            "SELECT id FROM jobs WHERE user_slug=? AND kind=? AND status IN ('queued','running')",
+            (user, kind),
         )
         if running:
             return running["id"]

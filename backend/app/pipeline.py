@@ -38,8 +38,16 @@ def _sig() -> str:
     return json.dumps({"model": cfg["models"]["embed"], "document_prefix": cfg["embed_document_prefix"]})
 
 
-def _write_sig() -> None:
+def _chunking_sig() -> str:
+    """The child granularity the retrievable rows were cut at (chunker params that
+    rechunk_all can heal from stored parent text). chunk_chars is deliberately absent:
+    changing parent layout needs a re-extract, not a re-chunk."""
+    return json.dumps({"version": "parent-child-v1", "child_chars": config.get()["child_chars"]})
+
+
+def _write_sigs() -> None:
     db.run("INSERT OR REPLACE INTO embedding_meta(key, value) VALUES ('sig', ?)", (_sig(),))
+    db.run("INSERT OR REPLACE INTO embedding_meta(key, value) VALUES ('chunking_sig', ?)", (_chunking_sig(),))
 
 
 def reembed_needed() -> bool:
@@ -52,6 +60,16 @@ def reembed_needed() -> bool:
     if stored and stored["value"] == _sig():
         return False
     return bool(db.one("SELECT 1 AS x FROM chunks LIMIT 1") or db.one("SELECT 1 AS x FROM notes LIMIT 1"))
+
+
+def rechunk_needed() -> bool:
+    """True when stored chunks predate the current child granularity (or have none). The
+    watcher queues a rechunk job on this — parent/child rollouts and child_chars changes
+    heal themselves with no user action."""
+    stored = db.one("SELECT value FROM embedding_meta WHERE key='chunking_sig'")
+    if stored and stored["value"] == _chunking_sig():
+        return False
+    return bool(db.one("SELECT 1 AS x FROM chunks LIMIT 1"))
 
 
 def _folders_to_scan(folder_id: int | None) -> tuple[list[dict], list[dict]]:
@@ -161,7 +179,9 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
     db.run(
         "UPDATE files SET title=?, meta_json=? WHERE id=?", (ext["title"], json.dumps(ext["meta"]), file_id)
     )
-    # 2. chunks (replace set for this file)
+    # 2. chunks (replace set for this file): parents tile the document, children tile each
+    # parent — children are the retrievable units (ragflow parent/child); a parent small
+    # enough to be its own child stays the retrievable unit
     cfg = config.get()
     chunks = chunker.chunk_pages(ext["pages"], cfg["chunk_chars"], cfg["chunk_overlap"])
     with db.conn() as c:
@@ -178,14 +198,40 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
                 for ch in chunks
             ],
         )
-        chunk_ids = [
+        parent_ids = [
             r["id"]
             for r in c.execute("SELECT id FROM chunks WHERE file_id=? ORDER BY seq", (file_id,)).fetchall()
         ]
-    # 3. embed chunks (bounded batches; a failed embedding must fail the file, not hide it)
-    if db.vec_enabled() and chunk_ids:
+        units: list[tuple] = []  # retrievable rows: (id, heading_path, text)
+        kids: list[tuple] = []
+        for ch, pid in zip(chunks, parent_ids):
+            pieces = chunker.subsplit(ch["text"], cfg["child_chars"])
+            if len(pieces) <= 1:
+                units.append((pid, ch["heading_path"], ch["text"]))
+                continue
+            for off, piece in pieces:
+                kids.append(
+                    (file_id, ch["seq"], ch["heading_path"], piece, ch["page"], ch["offset_start"] + off, pid)
+                )
+        if kids:
+            c.executemany(
+                "INSERT INTO chunks(file_id, seq, heading_path, text, page, offset_start, parent_id)"
+                " VALUES (?,?,?,?,?,?,?)",
+                kids,
+            )
+            child_ids = [
+                r["id"]
+                for r in c.execute(
+                    "SELECT id FROM chunks WHERE file_id=? AND parent_id IS NOT NULL ORDER BY id",
+                    (file_id,),
+                ).fetchall()
+            ]
+            units.extend((cid, k[2], k[3]) for cid, k in zip(child_ids, kids))  # insert order
+    # 3. embed the retrievable units (bounded batches; a failed embedding must fail the file,
+    # not hide it)
+    if db.vec_enabled() and units:
         vecs: list = []
-        inputs = [chunk_embed_text(rel, c["heading_path"] or "", c["text"]) for c in chunks]
+        inputs = [chunk_embed_text(rel, h or "", t) for _, h, t in units]
         for batch in _batched(inputs, EMBED_BATCH):
             got = await embed(batch, subject=rel)
             if len(got) != len(batch):
@@ -194,9 +240,9 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
         with db.conn() as c:
             c.executemany(
                 "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
-                [(cid, json.dumps(v)) for cid, v in zip(chunk_ids, vecs)],
+                [(uid, json.dumps(v)) for (uid, _, _), v in zip(units, vecs)],
             )
-        _write_sig()  # these vectors pin the index to the current embedding space
+        _write_sigs()  # these rows pin the index to the current embedding + chunking space
     # 4. note synthesis
     known_titles = [r["title"] for r in db.q("SELECT title FROM notes WHERE stale=0")]
     synth = await notes.synthesize_note(
@@ -229,11 +275,13 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
 async def reembed_all(job: Job) -> None:
     """Recompute every stored embedding from its source text (embeddings only, no LLM calls):
     the model or task prefixes changed, and one index must never mix two embedding spaces.
-    Chunk texts go through the same chunk_embed_text() as ingest, notes as title+summary."""
+    Chunk texts go through the same chunk_embed_text() as ingest, notes as title+summary.
+    Only retrievable units (leaf chunks) are embedded — context parents never carry vectors."""
     if not db.vec_enabled():
         return
     chunk_rows = db.q(
         "SELECT c.id, c.text, c.heading_path, f.path FROM chunks c JOIN files f ON f.id=c.file_id"
+        " WHERE c.id NOT IN (SELECT parent_id FROM chunks WHERE parent_id IS NOT NULL)"
     )
     note_rows = db.q("SELECT id, title, summary FROM notes WHERE stale=0")
     work = [
@@ -245,7 +293,7 @@ async def reembed_all(job: Job) -> None:
     ]
     total = sum(len(p) for _, p in work)
     if not total:
-        _write_sig()
+        _write_sigs()
         return
     with db.conn() as c:  # clear first: a partial run must not leave a mixed index behind
         c.execute("DELETE FROM vec_chunks")
@@ -266,8 +314,50 @@ async def reembed_all(job: Job) -> None:
                 )
             done += len(batch)
             job.progress(done / total, f"re-embedded {done}/{total} vectors")
-    _write_sig()
+    _write_sigs()
     audit("system", "reembed", "", {"vectors": total, "sig": json.loads(_sig())})
+
+
+async def rechunk_all(job: Job) -> None:
+    """Rebuild retrievable children from stored parent text at the current granularity —
+    the heal for parent/child rollouts and child_chars changes. Parents and notes are
+    untouched (no re-extraction, no LLM calls): children are derived data, so they are
+    deleted wholesale and re-derived, then every vector is re-embedded via reembed_all."""
+    cfg = config.get()
+    parents = db.q("SELECT * FROM chunks WHERE parent_id IS NULL")
+    kids: list[tuple] = []
+    for p in parents:
+        pieces = chunker.subsplit(p["text"], cfg["child_chars"])
+        if len(pieces) <= 1:
+            continue  # small parent stays its own retrievable unit
+        for off, piece in pieces:
+            kids.append(
+                (
+                    p["file_id"],
+                    p["seq"],
+                    p["heading_path"],
+                    piece,
+                    p["page"],
+                    p["offset_start"] + off,
+                    p["id"],
+                )
+            )
+    with db.conn() as c:
+        old = [r["id"] for r in c.execute("SELECT id FROM chunks WHERE parent_id IS NOT NULL").fetchall()]
+        if old:
+            marks = ",".join("?" * len(old))
+            c.execute(f"DELETE FROM chunks WHERE id IN ({marks})", old)
+            if db.vec_enabled():
+                c.execute(f"DELETE FROM vec_chunks WHERE rowid IN ({marks})", old)
+        if kids:
+            c.executemany(
+                "INSERT INTO chunks(file_id, seq, heading_path, text, page, offset_start, parent_id)"
+                " VALUES (?,?,?,?,?,?,?)",
+                kids,
+            )
+    job.progress(0.5, f"derived {len(kids)} child chunks from {len(parents)} parents")
+    await reembed_all(job)  # re-embeds every retrievable unit (children + small parents)
+    audit("system", "rechunk", "", {"parents": len(parents), "children": len(kids)})
 
 
 async def dispatch(kind: str, payload: dict, job: Job) -> None:
@@ -289,6 +379,9 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
     elif kind == "reembed":
         with _INGEST_LOCK:  # rewrites the vec tables ingest writes
             await reembed_all(job)
+    elif kind == "rechunk":
+        with _INGEST_LOCK:  # rebuilds child rows + vec tables ingest writes
+            await rechunk_all(job)
     elif kind == "retag":
         await tagmod.retag_job(payload["tag"], job)
     elif kind == "drill":
