@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 
-from . import db
+from . import config, db
 from .ollama_client import embed
 
 # classic RRF constant (Cormack et al.): damps rank gaps so one list's top hit does not
 # outweigh a hit both lists agree on
 RRF_K = 60
+
+# English function words are noise in OR-term matching ('of' matches 'Raman spectrum of
+# graphene' for any question), so they never become terms. 1-char terms are dropped too —
+# 'd' matches 'the D band' — except non-ASCII ones: '谱' must still find '知识图谱' (CJK runs
+# tokenize as one word, so single chars only ever match via the LIKE fallback below).
+_STOP = frozenset(
+    "a an and are as at be been but by for from if in into is it its no not of on or such"
+    " that the their then there these they this to was will with".split()
+)
 
 
 async def search(
@@ -38,7 +47,9 @@ async def search(
 
 def _fts(query: str, limit: int) -> list[int]:
     words = [w.replace('"', "") for w in query.split()]  # a raw " breaks FTS5 syntax
-    terms = " OR ".join(f'"{t}"' for t in words if t)  # keep 1-char terms: CJK queries need them
+    terms = " OR ".join(
+        f'"{t}"' for t in words if t and t.lower() not in _STOP and (len(t) > 1 or ord(t[0]) > 127)
+    )
     if not terms:
         return []
     rows = db.q("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?", (terms, limit))
@@ -59,12 +70,16 @@ async def _vec(query: str, limit: int) -> list[int]:
     vecs = await embed([query], purpose="embed", subject="search", kind="query")
     if not vecs:
         return []
+    floor = config.get()["threshold_vector_hit"]
     with db.conn() as c:
         rows = c.execute(
-            "SELECT rowid FROM vec_chunks WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-            (json.dumps(vecs[0]), limit),
+            "SELECT rowid, vec_distance_cosine(embedding, ?) AS cd FROM vec_chunks"
+            " WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+            (json.dumps(vecs[0]), json.dumps(vecs[0]), limit),
         ).fetchall()
-    return [r["rowid"] for r in rows]
+    # per-row floor before ranking (gretta ADR-020): a below-threshold row must never occupy
+    # a top-k slot, so an unrelated query contributes nothing instead of the least-bad chunks
+    return [r["rowid"] for r in rows if 1 - float(r["cd"]) >= floor]
 
 
 def _hydrate(

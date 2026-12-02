@@ -67,7 +67,7 @@ export interface Citation { n: number; note_slug: string; path: string; page: nu
 export interface ChatResponse { session_id: string; answer: string; citations: Citation[] }
 export interface AuditData { rows: AuditRow[]; total: number }
 export interface AuditRow { id: number; ts: string; actor: string; action: string; subject: string; payload: unknown }
-export interface Settings { models: { chat: string; embed: string }; threshold_semantic_edge: number; retag_shortlist: number; scan_interval_sec: number; scan_batch_limit: number }
+export interface Settings { models: { chat: string; embed: string }; threshold_vector_hit: number; threshold_semantic_edge: number; retag_shortlist: number; scan_interval_sec: number; scan_batch_limit: number }
 export interface Stats { files: number; notes: number; chunks: number; tags: number; edges: number; llm_runs: number; audit_events: number }
 // Not in the stated contract — assumed list endpoint so pending proposals can be rendered.
 export interface Proposal { note_slug: string; name: string; confidence?: number; rationale?: string }

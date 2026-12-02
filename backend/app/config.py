@@ -20,6 +20,10 @@ DEFAULTS = {
     # embedding models trained without task prompts.
     "embed_query_prefix": "search_query: ",
     "embed_document_prefix": "search_document: ",
+    # vector-hit floor (gretta ADR-020): an unrelated query injects nothing, not the
+    # least-bad chunk. Calibrated on our corpus: off-topic top hits score <=0.565 cosine,
+    # on-topic >=0.573. shortcut: max-of-N drifts up as the corpus grows — re-measure then
+    "threshold_vector_hit": 0.55,
     "threshold_semantic_edge": 0.75,
     # passage-level similarity runs lower than title/summary similarity for the same
     # relatedness, so cross-document links get their own (lower) bar
@@ -112,6 +116,7 @@ def public_settings() -> dict:
     c = get()
     return {
         "models": c["models"],
+        "threshold_vector_hit": c["threshold_vector_hit"],
         "threshold_semantic_edge": c["threshold_semantic_edge"],
         "retag_shortlist": c["retag_shortlist"],
         "scan_interval_sec": c["scan_interval_sec"],

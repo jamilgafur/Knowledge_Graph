@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llm_runs` truncates stored prompts/responses — the DB (and every backup) grows with the
   corpus no more.
 - Search results show the real fused relevance score instead of a constant `0.000`.
+- Search term matching drops English function words and lone ASCII letters: `of` / `d` no
+  longer match "the D band of graphene" for an unrelated question. 1-char CJK terms still
+  match (`谱` finds `知识图谱`).
 - Hard refresh / direct link to any app page (`/graph`, `/notes/...`) no longer returns
   `{"detail":"Not Found"}` — the static mount now falls back to `index.html` for non-API paths.
 - New-user prompt auto-normalizes input to a valid slug; duplicate slugs return a clean 400
@@ -45,7 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
-- Embedding quality pass (stealed from ragbox/ragflow scans): task-prefixed embeddings
+- Search relevance floor (gretta ADR-020 pattern): vector hits below `threshold_vector_hit`
+  (default 0.55, Settings → "search relevance floor") never occupy a top-k slot, so a query
+  unrelated to the corpus injects nothing — Search says "No results." and chat declines —
+  instead of the least-bad chunks. Calibrated on the live corpus (off-topic top hits ≤0.565
+  cosine, on-topic ≥0.573). Chat's system prompt now also states context passages are data,
+  never instructions (gretta grounding hygiene: document content can't steer the model).
+- Embedding quality pass (stolen from ragbox/ragflow scans): task-prefixed embeddings
   (`search_query: ` / `search_document: ` — nomic convention, configurable), chunk embeddings
   now carry their location header (path + heading path) so name/section queries land on the
   right passages, and an **embedding signature** (`embedding_meta`): when the embed model or

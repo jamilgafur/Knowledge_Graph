@@ -291,7 +291,13 @@ def put_settings(body: dict):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     audit("user", "settings_change", "", body)
-    keys = ("models", "threshold_semantic_edge", "retag_shortlist", "scan_interval_sec")
+    keys = (
+        "models",
+        "threshold_vector_hit",
+        "threshold_semantic_edge",
+        "retag_shortlist",
+        "scan_interval_sec",
+    )
     return {k: cfg[k] for k in keys}
 
 

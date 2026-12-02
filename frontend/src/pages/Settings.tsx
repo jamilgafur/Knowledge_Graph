@@ -84,6 +84,10 @@ export default function Settings() {
         <label>embed model
           <input value={s.models.embed} onChange={(e) => setS({ ...s, models: { ...s.models, embed: e.target.value } })} />
         </label>
+        <label>search relevance floor
+          <input type="number" step="0.01" min="0" max="1" value={s.threshold_vector_hit}
+            onChange={(e) => setS({ ...s, threshold_vector_hit: num(e.target.value) })} />
+        </label>
         <label>semantic edge threshold
           <input type="number" step="0.01" min="0" max="1" value={s.threshold_semantic_edge}
             onChange={(e) => setS({ ...s, threshold_semantic_edge: num(e.target.value) })} />

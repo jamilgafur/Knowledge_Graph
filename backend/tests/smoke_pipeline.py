@@ -461,4 +461,42 @@ check(
     db.one("SELECT value FROM embedding_meta WHERE key='sig'") is not None,
 )
 
+# --- the vector-hit floor: an unrelated query injects nothing, not the least-bad chunk ---
+import math  # noqa: E402
+
+import app.retrieval as rv  # noqa: E402
+
+_readme = "SELECT id FROM files WHERE path='readme.txt'"
+_near_id = db.one(f"SELECT id FROM chunks WHERE file_id=({_readme})")["id"]
+db.run(f"INSERT INTO chunks(file_id, seq, text) VALUES (({_readme}), 99, 'far chunk')")
+_far_id = db.one("SELECT id FROM chunks WHERE seq=99 AND text='far chunk'")["id"]
+_near_v = [0.9, math.sqrt(1 - 0.9**2)] + [0.0] * 766  # cosine 0.9 to the query vector below
+_far_v = [0.2, math.sqrt(1 - 0.2**2)] + [0.0] * 766  # cosine 0.2
+with db.conn() as c:  # reembed already gave these rows vectors: replace, don't collide
+    c.execute("DELETE FROM vec_chunks WHERE rowid IN (?, ?)", (_near_id, _far_id))
+    c.execute("INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)", (_near_id, json.dumps(_near_v)))
+    c.execute("INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)", (_far_id, json.dumps(_far_v)))
+
+
+async def _query_vec(texts, **kw):
+    return [[1.0, 0.0] + [0.0] * 766 for _ in texts]
+
+
+rv.embed = _query_vec
+got = asyncio.run(rv._vec("anything", 10))
+check("floor keeps the on-topic vector", _near_id in got)
+check("floor drops the unrelated vector", _far_id not in got)
+config.patch({"threshold_vector_hit": 0.1})
+got = asyncio.run(rv._vec("anything", 10))
+check("the floor is what filters (low threshold passes both)", _far_id in got)
+config.patch({"threshold_vector_hit": 0.55})
+
+# --- OR-term precision: stopwords and lone ASCII letters must not match junk ---
+db.run(f"INSERT INTO chunks(file_id, seq, text) VALUES (({_readme}), 97, 'the D band of physics')")
+check(
+    "stopword/1-char terms don't match 'the D band of physics'",
+    rv._fts("symptoms of vitamin d deficiency", 6) == [],
+)
+check("meaningful terms still match", rv._fts("band physics", 6) != [])
+
 print(f"\nSMOKE PASSED ({ok} checks)")
