@@ -1,11 +1,13 @@
-"""Tag CRUD, ingest-time proposals, and the retag pipeline (embed shortlist -> LLM confirm)."""
+"""Tag CRUD, ingest-time proposals, and the retag pipeline (local IDF -> LLM for leftovers)."""
 
 from __future__ import annotations
 
 import json
+import math
 
 from . import config, db
 from .audit import audit
+from .chat import _content_words
 from .jobs import Job, submit
 from .ollama_client import chat, embed
 
@@ -17,6 +19,32 @@ Note summary: {summary}
 
 Does this note warrant the tag "{name}" given the tag's meaning?
 Answer with ONLY: YES <one-line rationale>  or  NO <one-line rationale>"""
+
+IDF_APPLY_FLOOR = 0.8  # weighted containment above which the local match decides alone
+
+
+def idf_map(docs: list[set[str]]) -> dict[str, float]:
+    """Term -> IDF weight over the corpus: log((N+1)/(df+1)) + 1 — rare terms decide, terms
+    in every note barely count. Pure."""
+    n = len(docs)
+    df: dict[str, int] = {}
+    for terms in docs:
+        for t in terms:
+            df[t] = df.get(t, 0) + 1
+    return {t: math.log((n + 1) / (d + 1)) + 1 for t, d in df.items()}
+
+
+def idf_verdict(tag_terms: set[str], note_terms: set[str], idf: dict[str, float]) -> str:
+    """Phase-one local judge: 'apply' when the note carries most of the tag's IDF weight
+    (>= IDF_APPLY_FLOOR of it), 'clear' when it carries none, else 'ask' — only the
+    ambiguous middle reaches the LLM. Pure."""
+    if not tag_terms:
+        return "ask"
+    total = sum(idf.get(t, 1.0) for t in tag_terms)
+    matched = sum(idf.get(t, 1.0) for t in tag_terms & note_terms)
+    if not matched:
+        return "clear"
+    return "apply" if matched / total >= IDF_APPLY_FLOOR else "ask"
 
 
 def create_tag(name: str, description: str, actor: str = "user") -> tuple[str, str | None]:
@@ -118,19 +146,33 @@ async def retag_job(tag_name: str, job: Job) -> None:
     if not tag:
         raise ValueError(f"tag not found: {tag_name}")
     job.progress(0.05, "shortlisting")
-    notes = db.q("SELECT id, slug, title, summary FROM notes WHERE stale=0")
+    notes = db.q("SELECT id, slug, title, summary, body_md FROM notes WHERE stale=0")
     shortlist = await _shortlist(tag, notes) if db.vec_enabled() else [n["id"] for n in notes]
-    applied = cleared = 0
+    # phase 1 (local, no LLM): IDF-weighted term match decides the clear cases — full
+    # containment applies, zero overlap clears; only the ambiguous middle is asked
+    tag_terms = _content_words(f"{tag['name'].replace('-', ' ')} {tag['description'] or ''}")
+    note_terms = {n["id"]: _content_words(f"{n['title']} {n['summary']} {n['body_md']}") for n in notes}
+    idf = idf_map(list(note_terms.values()))
+    applied = cleared = asked = 0
     for i, n in enumerate(notes):
         job.check_cancelled()
         job.progress(0.1 + 0.85 * i / max(1, len(notes)), n["slug"])
-        if n["id"] not in shortlist:
-            # not a candidate: make sure no stale model-assignment lingers
-            r = db.run(
+        verdict = idf_verdict(tag_terms, note_terms[n["id"]], idf) if n["id"] in shortlist else "clear"
+        if verdict == "clear":
+            # not a candidate (or locally ruled out): make sure no stale model-assignment lingers
+            cleared += db.run(
                 "DELETE FROM note_tags WHERE note_id=? AND tag_id=? AND actor != 'user'", (n["id"], tag["id"])
             )
-            cleared += r
             continue
+        if verdict == "apply":
+            db.run(
+                "INSERT OR REPLACE INTO note_tags(note_id, tag_id, confidence, rationale, actor, pending)"
+                " VALUES (?,?,?,?,?,0)",
+                (n["id"], tag["id"], 0.8, "local idf match", "model"),
+            )
+            applied += 1
+            continue
+        asked += 1
         raw = await chat(
             CONFIRM_PROMPT.format(
                 name=tag["name"],
@@ -157,7 +199,13 @@ async def retag_job(tag_name: str, job: Job) -> None:
         "system",
         "retag",
         tag_name,
-        {"applied": applied, "cleared": cleared, "shortlisted": len(shortlist), "corpus": len(notes)},
+        {
+            "applied": applied,
+            "cleared": cleared,
+            "llm": asked,
+            "shortlisted": len(shortlist),
+            "corpus": len(notes),
+        },
     )
 
 

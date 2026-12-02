@@ -318,6 +318,52 @@ check("grounded citation is supported", _ask["citations"][0]["supported"] is Tru
 check("hallucinated citation is flagged", _ask["citations"][1]["supported"] is False)
 check("unsupported citation never steers the usage graph", _stub.cites == [["g-note"]])
 
+# --- two-phase retag: the LLM is only asked about the ambiguous middle ---
+import app.tags as tagsmod  # noqa: E402
+
+db.run("INSERT INTO tags(name, description, created_by) VALUES ('graphene-raman', '', 'user')")
+db.run(
+    "INSERT INTO notes(slug, title, summary, body_md) VALUES"
+    " ('t-yes', 'Graphene Raman', 'graphene raman spectrum', '')"
+)
+db.run("INSERT INTO notes(slug, title, summary, body_md) VALUES ('t-no', 'Transformers', 'attention', '')")
+db.run("INSERT INTO notes(slug, title, summary, body_md) VALUES ('t-mid', 'Graphene', 'graphene layers', '')")
+_asked: list[str] = []
+
+
+async def _counting_chat(prompt, **kw):
+    _asked.append(prompt)
+    return "NO not really about both"
+
+
+async def _all_short(tag, notes):
+    return {n["id"] for n in notes}
+
+
+_orig_tchat, _orig_short = tagsmod.chat, tagsmod._shortlist
+tagsmod.chat, tagsmod._shortlist = _counting_chat, _all_short
+try:
+    asyncio.run(tagsmod.retag_job("graphene-raman", Job("smoke-retag")))
+finally:
+    tagsmod.chat, tagsmod._shortlist = _orig_tchat, _orig_short
+check(
+    "clear hit applies without the LLM",
+    db.one(
+        "SELECT confidence AS c FROM note_tags WHERE note_id=(SELECT id FROM notes WHERE slug='t-yes')"
+        " AND tag_id=(SELECT id FROM tags WHERE name='graphene-raman')"
+    )["c"]
+    == 0.8,
+)
+check(
+    "clear miss clears without the LLM",
+    db.one(
+        "SELECT 1 AS x FROM note_tags WHERE note_id=(SELECT id FROM notes WHERE slug='t-no')"
+        " AND tag_id=(SELECT id FROM tags WHERE name='graphene-raman')"
+    )
+    is None,
+)
+check("only the ambiguous middle reaches the LLM", len(_asked) == 1 and "Graphene" in _asked[0])
+
 # --- a document breaks down into structured parts (idea / method / metric / related-work / ...) ---
 from app.ingest import drill as drill_mod  # noqa: E402
 

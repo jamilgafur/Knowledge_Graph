@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Two-phase tagging (local IDF first, LLM for leftovers): a corpus-wide retag now decides
+  the clear cases locally — full IDF-weighted term containment applies, zero overlap clears
+  — and sends only the ambiguous middle to the judge LLM. Measured live: a retag of the
+  36-note corpus dropped from 36 LLM calls to 10, with every LLM verdict keeping its
+  rationale. Local applies land at confidence 0.8 (`local idf match`), LLM confirms at 0.9.
+  The retag audit payload now reports `llm` so the savings are visible per run.
 - Composite chat retrieval query (gretta): follow-up turns retrieve against the message plus
   the last 1,200 chars of conversation, so "and what about the second one?" finds the
   document it refers to instead of junk (measured live: message alone ranked `readme.txt`

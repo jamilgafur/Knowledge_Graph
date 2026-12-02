@@ -759,6 +759,21 @@ check(
     citation_support("Raman [1]?", 1, "raman spectroscopy")
     and not citation_support("Xrd [1]?", 1, "raman spectroscopy"),
 )
+
+# --- two-phase tagging: local IDF decides the clear cases, the LLM gets the middle ---
+from app.tags import idf_map, idf_verdict  # noqa: E402
+
+_idf = idf_map([{"graphene", "raman", "spectrum"}, {"graphene", "layers"}, {"transformer", "attention"}])
+check("rare terms weigh more than ubiquitous ones", _idf["transformer"] > _idf["graphene"])
+check(
+    "full tag containment applies locally",
+    idf_verdict({"transformer", "attention"}, {"transformer", "attention", "extra"}, _idf) == "apply",
+)
+check("zero overlap clears locally", idf_verdict({"transformer"}, {"raman"}, _idf) == "clear")
+check(
+    "partial overlap goes to the LLM",
+    idf_verdict({"transformer", "attention"}, {"transformer"}, _idf) == "ask",
+)
 check("small parent is its own child", subsplit("tiny text", 500) == [(0, "tiny text")])
 check(
     "punctuation-free run stays whole (tables)",
