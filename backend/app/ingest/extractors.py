@@ -10,7 +10,35 @@ from datetime import datetime
 from pathlib import Path
 
 OCR_MIN_CHARS = 50  # PDF page below this gets OCR (scanned page)
+TABLE_MAX_ROWS = 200  # a pathological grid must not become a 100k-char chunk
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
+
+
+def _table_md(rows: list[list[str]], max_rows: int = TABLE_MAX_ROWS) -> str:
+    """Markdown grid so a table keeps its row/column relationships: raw extraction flattens
+    'Method|BLEU|Speed' into an unreadable column of words. Pipes inside cells are escaped,
+    all-empty spacer columns are dropped (table detectors split columns inconsistently across
+    versions), and huge tables truncate with a marker instead of blowing the chunk budget
+    (RAG-Anything)."""
+
+    def cell(c: str) -> str:
+        return (c or "").replace("\n", " ").replace("|", "\\|").strip()
+
+    grid = [[cell(c) for c in r] for r in rows[:max_rows]]
+    if not grid:
+        return ""
+    width = max(len(r) for r in grid)
+    grid = [r + [""] * (width - len(r)) for r in grid]
+    keep = [j for j in range(width) if any(r[j] for r in grid)]
+    if not keep:  # every cell empty: nothing retrievable in here
+        return ""
+    grid = [[r[j] for j in keep] for r in grid]
+    out = ["| " + " | ".join(grid[0]) + " |", "|" + "---|" * len(keep)]
+    for r in grid[1:]:
+        out.append("| " + " | ".join(r) + " |")
+    if len(rows) > max_rows:
+        out.append(f"| ... ({len(rows) - max_rows} more rows) |")
+    return "\n".join(out)
 
 
 def extract(path: Path) -> dict:
@@ -51,13 +79,34 @@ def extract_html(path: Path) -> dict:
 
 
 def extract_docx(path: Path) -> dict:
-    """Paragraph text (empty paragraphs dropped) as one page; core properties give the title
+    """Body content in document order — paragraphs, tables and inline equations included.
+    python-docx's Paragraph.text silently drops both (tables are not paragraphs, OMML math
+    has no w:t runs), so neither would ever reach the index. Core properties give the title
     and put author + created date into meta."""
     import docx
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
     d = docx.Document(path)
     props = d.core_properties
-    text = "\n\n".join(p.text for p in d.paragraphs if p.text.strip())
+    parts: list[str] = []
+    for child in d.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            if any(n.tag == qn("m:t") for n in child.iter()):
+                # equation present: walk text nodes in order so the math lands inline
+                # (linearized — a fraction reads 'ab' — but present instead of deleted)
+                t = "".join(n.text or "" for n in child.iter() if n.tag in (qn("w:t"), qn("m:t")))
+            else:
+                t = Paragraph(child, d).text
+            if t.strip():
+                parts.append(t)
+        elif tag == "tbl":
+            md = _table_md([[c.text for c in row.cells] for row in Table(child, d).rows])
+            if md:
+                parts.append(md)
+    text = "\n\n".join(parts)
     return {
         "title": props.title or path.stem,
         "text": text,
@@ -66,10 +115,51 @@ def extract_docx(path: Path) -> dict:
     }
 
 
+def _page_text(page) -> str:
+    """Page text with detected tables spliced in as markdown at their position: raw extraction
+    flattens table rows into a column of words ('Method\\nBLEU\\nSpeed\\nours...') and the row/
+    column relationships are gone. Words whose center falls inside a table bbox are replaced
+    by that table's grid exactly once, so reading order around the table is preserved.
+    shortcut: a scanned-page table OCRs as flat text (no text layer to detect), fix with
+    vision/table-OCR if scanned tables become common."""
+    tabs = [t for t in page.find_tables().tables if t.extract()]
+    if not tabs:
+        return page.get_text().strip()
+    grids = [(_table_md(t.extract()), t.bbox) for t in tabs]
+    out: list[str] = []
+    line: list[str] = []
+    cur = None
+    done: set[int] = set()
+
+    def flush() -> None:
+        if line:
+            out.append(" ".join(line))
+            line.clear()
+
+    for x0, y0, x1, y1, word, bno, lno, _wno in page.get_text("words"):
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        hit = next(
+            (k for k, (_, bb) in enumerate(grids) if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]),
+            None,
+        )
+        if hit is not None:
+            if hit not in done:
+                flush()
+                out.append(grids[hit][0])
+                done.add(hit)
+            continue
+        if (bno, lno) != cur:
+            flush()
+            cur = (bno, lno)
+        line.append(word)
+    flush()
+    return "\n".join(out)
+
+
 def extract_pdf(path: Path) -> dict:
-    """Per-page text (page numbers 1-based, kept for citations). Scanned pages — under
-    OCR_MIN_CHARS of embedded text — get tesseract OCR when it is installed; meta records
-    author, page_count, ocr_pages and the PDF creation date."""
+    """Per-page text (page numbers 1-based, kept for citations) with tables preserved as
+    markdown grids. Scanned pages — under OCR_MIN_CHARS of embedded text — get tesseract OCR
+    when it is installed; meta records author, page_count, ocr_pages and the PDF creation date."""
     import fitz  # pymupdf
 
     doc = fitz.open(path)
@@ -77,7 +167,7 @@ def extract_pdf(path: Path) -> dict:
     pages: list[tuple[int, str]] = []
     ocr_pages = 0
     for i, page in enumerate(doc):
-        text = page.get_text().strip()
+        text = _page_text(page)
         if len(text) < OCR_MIN_CHARS and _has_tesseract():
             rendered = _ocr_pixmap(page)
             if rendered:

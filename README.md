@@ -47,7 +47,8 @@ Multiple people can share one instance — each gets a fully independent brain.
 - **Backup** — one click downloads a consistent tar.gz of your whole brain (db + vault +
   uploads + settings + folder registry). Restore is dropping the files back.
 - **Broad extraction** — PDF (per-page, Tesseract OCR fallback for scans), DOCX, HTML,
-  Markdown, plain text, images (OCR + EXIF metadata).
+  Markdown, plain text, images (OCR + EXIF metadata). Tables survive as markdown grids
+  (PDF + DOCX) and DOCX equations are no longer dropped.
 - **Connected notes** — the LLM synthesizes one note per document, then the system wires up
   explicit `[[wikilinks]]` and semantic-similarity edges into a navigable graph.
 - **Self-evolving graph** — the vector index (sqlite-vec) discovers connections between

@@ -499,4 +499,57 @@ check(
 )
 check("meaningful terms still match", rv._fts("band physics", 6) != [])
 
+# --- multimodal extraction: tables and equations must reach the index (RAG-Anything) ---
+# standalone fixtures outside the corpus: the graph checks above count exact edges
+import tempfile  # noqa: E402
+
+import docx as _docx  # noqa: E402
+import fitz  # noqa: E402
+from docx.oxml import parse_xml  # noqa: E402
+
+_td = Path(tempfile.mkdtemp(prefix="brain-mm-"))
+_dx = _docx.Document()
+_dx.add_paragraph("Einstein showed ")
+_p = _dx.paragraphs[-1]
+_p._p.append(
+    parse_xml(
+        '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+        "<m:r><m:t>E=mc</m:t></m:r></m:oMath>"
+    )
+)
+_p.add_run(" in 1905.")
+_tb = _dx.add_table(rows=2, cols=3)
+for i, row in enumerate([["Method", "BLEU", "Speed"], ["ours", "41.2", "fast"]]):
+    for j, cell in enumerate(row):
+        _tb.rows[i].cells[j].text = cell
+_dx.add_paragraph("Trailing paragraph.")
+_dxpath = _td / "probe.docx"
+_dx.save(_dxpath)
+ext = extractors.extract(_dxpath)
+check("docx table lands as a markdown grid", "| Method | BLEU | Speed |" in ext["text"])
+check("docx table rows survive together", "| ours | 41.2 | fast |" in ext["text"])
+check("docx equation text is not deleted", "E=mc" in ext["text"] and "1905" in ext["text"])
+check("docx paragraphs keep their order", ext["text"].index("Einstein") < ext["text"].index("Trailing"))
+
+_pdf = fitz.open()
+_pg = _pdf.new_page(width=400, height=250)
+_pg.insert_text(fitz.Point(40, 40), "Results are summarized below.")
+_rows = [["Method", "BLEU", "Speed"], ["ours", "41.2", "fast"], ["base", "38.0", "slow"]]
+_x0, _y0, _cw, _ch = 40, 60, 100, 30
+for _i in range(4):
+    _pg.draw_line(fitz.Point(_x0, _y0 + _i * _ch), fitz.Point(_x0 + 3 * _cw, _y0 + _i * _ch))
+for _j in range(4):
+    _pg.draw_line(fitz.Point(_x0 + _j * _cw, _y0), fitz.Point(_x0 + _j * _cw, _y0 + 3 * _ch))
+for _i, _row in enumerate(_rows):
+    for _j, _cell in enumerate(_row):
+        _pg.insert_text(fitz.Point(_x0 + _j * _cw + 8, _y0 + _i * _ch + 20), _cell, fontsize=11)
+_pdfpath = _td / "probe.pdf"
+_pdf.save(_pdfpath)
+_pdf.close()
+ext = extractors.extract(_pdfpath)
+check("pdf table lands as a markdown grid", "| Method | BLEU | Speed |" in ext["text"])
+check("pdf table rows survive together", "| base | 38.0 | slow |" in ext["text"])
+check("pdf text around the table survives", "Results are summarized below." in ext["text"])
+check("pdf raw flattened table is replaced", "Method\nBLEU\nSpeed" not in ext["text"])
+
 print(f"\nSMOKE PASSED ({ok} checks)")

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- DOCX tables and inline equations are no longer silently deleted: python-docx's
+  `Paragraph.text` drops both (tables aren't paragraphs, OMML math has no `w:t` runs), so
+  they never reached the index. Both are now extracted in document order (equations
+  linearized).
 - Wikilinks in note bodies (`[[Exact Title]]`) open the right note again. They were rendered
   as `/notes/<Title>` while routes expect slugs, so every "Related" / "Part of" link 404'd.
   Titles resolve through the note list; a link to a title that has no note yet renders as
@@ -48,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Multimodal extraction (RAG-Anything's core insight — tables/figures are retrievable
+  content, not noise): PDF tables are serialized as markdown grids spliced in at their
+  position (`find_tables` + word-bbox replacement), so row/column relationships survive into
+  chunks and answers instead of a flattened column of words. All-empty spacer columns are
+  dropped and huge tables truncate with a `(N more rows)` marker (honest budgeting).
 - Search relevance floor (gretta ADR-020 pattern): vector hits below `threshold_vector_hit`
   (default 0.55, Settings → "search relevance floor") never occupy a top-k slot, so a query
   unrelated to the corpus injects nothing — Search says "No results." and chat declines —

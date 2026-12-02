@@ -688,6 +688,27 @@ check(
 )
 check("chunk embed text is bare without a header", pl.chunk_embed_text("", "", "t") == "t")
 
+# --- table serialization keeps row/column relationships (RAG-Anything multimodal) ---
+from app.ingest.extractors import _table_md  # noqa: E402
+
+_md = _table_md([["Method", "BLEU"], ["ours", "41.2"]])
+check(
+    "table becomes a markdown grid",
+    _md == "| Method | BLEU |\n|---|---|\n| ours | 41.2 |",
+)
+check(
+    "pipes in cells are escaped",
+    _table_md([["h1", "h2"], ["a|b", "c"]]).splitlines()[2] == "| a\\|b | c |",
+)
+check(
+    "all-empty spacer columns are dropped",
+    _table_md([["Method", "", "BLEU"], ["ours", "", "41.2"]])
+    == "| Method | BLEU |\n|---|---|\n| ours | 41.2 |",
+)
+_trunc = _table_md([["h"], ["1"], ["2"], ["3"]], max_rows=2)
+check("giant tables truncate with a marker", "more rows" in _trunc and "| 3 |" not in _trunc)
+check("empty table serializes to nothing", _table_md([]) == "")
+
 identity.create_user("reembed")
 db.init()
 identity.current_user.set("reembed")
