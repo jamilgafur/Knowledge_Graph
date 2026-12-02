@@ -2,6 +2,11 @@ COMPOSE := docker compose -f compose.yml
 COMPOSE_GPU := $(COMPOSE) -f compose.gpu.yml
 PYIMAGE := python:3.12-slim
 FEIMAGE := node:22-alpine
+# compose names volumes <project>_brain_data with project = the directory name
+DATAVOL := $(notdir $(CURDIR))_brain_data
+# same sources root the app mounts; without it the eval container "repairs" the live
+# folder registry to a scratch path (identity.ensure sees no /sources mount)
+SRCROOT := $(or $(SOURCES_ROOT),$(SOURCE_DIR),./papers)
 
 up:        ## cpu-only start (rebuilds)
 	$(COMPOSE) up -d --build
@@ -23,6 +28,11 @@ test:      ## unit + smoke gates (no LLM needed)
 	docker run --rm -v "$$PWD/backend:/app" -w /app $(PYIMAGE) sh -c \
 	  "pip install -q httpx pydantic pymupdf pillow python-docx trafilatura sqlite-vec >/dev/null 2>&1 \
 	   && python tests/test_core.py && python tests/smoke_pipeline.py"
+
+eval:      ## retrieval quality + floor calibration against the live volume (needs ollama)
+	docker run --rm --network host -v "$$PWD/backend:/app" -v $(DATAVOL):/data -v $(SRCROOT):/sources:ro -w /app $(PYIMAGE) sh -c \
+	  "pip install -q httpx pydantic pymupdf pillow python-docx trafilatura sqlite-vec >/dev/null 2>&1 \
+	   && python tests/eval_retrieval.py --check-labels && python tests/eval_retrieval.py --probe"
 
 lint:      ## ruff check + format check (backend)
 	docker run --rm -v "$$PWD/backend:/app" -w /app $(PYIMAGE) sh -c \

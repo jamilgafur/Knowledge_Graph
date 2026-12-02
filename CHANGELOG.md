@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Retrieval eval harness (`make eval`): labeled (query → expected text) pairs scored as
+  hit@1/3/5 + MRR, an off-topic leakage rate (does the relevance floor inject nothing?), and
+  `--probe` reporting the top-hit cosine boundary between on-topic and off-topic queries.
+  Ranking changes now land with before/after numbers instead of vibes; labels self-validate
+  against the corpus so stale expectations are named, not silently missed.
 - Multimodal extraction (RAG-Anything's core insight — tables/figures are retrievable
   content, not noise): PDF tables are serialized as markdown grids spliced in at their
   position (`find_tables` + word-bbox replacement), so row/column relationships survive into

@@ -319,6 +319,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). In short:
 ```bash
 make verify        # all offline gates: unit + smoke tests, lint, frontend build, docs
 make docs          # Sphinx site -> docs/_build/html (tutorial + full API reference)
+make eval          # retrieval quality (hit@k/MRR) + floor calibration on the live volume
 ./scripts/verify_e2e.sh   # live gates against a running stack
 ```
 

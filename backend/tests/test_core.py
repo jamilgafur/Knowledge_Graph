@@ -709,6 +709,21 @@ _trunc = _table_md([["h"], ["1"], ["2"], ["3"]], max_rows=2)
 check("giant tables truncate with a marker", "more rows" in _trunc and "| 3 |" not in _trunc)
 check("empty table serializes to nothing", _table_md([]) == "")
 
+# --- retrieval eval harness math (tests/eval_retrieval.py grades live ranking changes) ---
+from eval_retrieval import metrics, ranks_for  # noqa: E402
+
+_r = [
+    {"title": "Other", "snippet": "unrelated text", "path": "x.md", "note_slug": "x"},
+    {"title": "Raman Notes", "snippet": "the D band", "path": "g.md", "note_slug": "g"},
+]
+check("rank of first matching hit (case-insensitive)", ranks_for(_r, ["d band"]) == 2)
+check("no match is a miss", ranks_for(_r, ["succulents"]) == 0)
+_m = metrics([1, 2, 0])
+check(
+    "hit@k and MRR math",
+    _m == {"hit@1": 0.333, "hit@3": 0.667, "hit@5": 0.667, "mrr": 0.5},
+)
+
 identity.create_user("reembed")
 db.init()
 identity.current_user.set("reembed")

@@ -1,0 +1,38 @@
+{
+  "_comment": "Labeled retrieval pairs for tests/eval_retrieval.py. expect[] values are case-insensitive substrings; a hit matches if title/snippet/path/note_slug contains any of them. Values must exist in real chunk text (make eval checks this).",
+  "on_topic": [
+    { "query": "what are the main features in the raman spectrum of graphene", "expect": ["raman spectrum of graphene"] },
+    { "query": "D band G band 2D band raman graphene", "expect": ["d band", "raman"] },
+    { "query": "chemical vapor deposition on copper foil monolayer graphene", "expect": ["chemical vapor deposition"] },
+    { "query": "graphene cvd growth and raman signatures lab notes", "expect": ["raman signatures", "cvd growth"] },
+    { "query": "how to synthesize monolayer graphene", "expect": ["graphene synthesis", "chemical vapor deposition"] },
+    { "query": "transformer variants BERT GPT Linformer Performer", "expect": ["variants include bert"] },
+    { "query": "multi-head self-attention and positional encodings", "expect": ["multi-head self-attention", "positional"] },
+    { "query": "attention is all you need abstract", "expect": ["attention is all you need", "sequence transduction"] },
+    { "query": "quadratic attention cost efficient transformers", "expect": ["quadratic attention", "linformer"] },
+    { "query": "key value caching avoids recomputing attention keys and values", "expect": ["key-value caching"] },
+    { "query": "beam reordering sliding window eviction prefix sharing", "expect": ["beam reordering", "prefix sharing"] },
+    { "query": "prefix sharing time to first token improvement", "expect": ["prefix sharing", "time-to-first-token"] },
+    { "query": "does quantizing the cache to int4 hurt retrieval-heavy prompts", "expect": ["quantizing the cache", "int4"] },
+    { "query": "decoding throughput benchmark paged attention", "expect": ["paged-attention", "benchmarks 2026"] },
+    { "query": "which method has the best BLEU and speed", "expect": ["bleu"] },
+    { "query": "hybrid retrieval bm25 plus embeddings evaluation", "expect": ["retrieval evaluation", "hybrid retrieval"] },
+    { "query": "retrieval evaluation plan for the knowledge base", "expect": ["retrieval evaluation"] },
+    { "query": "test corpus for the ingest pipeline", "expect": ["test corpus"] },
+    { "query": "what does the transformer architecture look like", "expect": ["architecture"] },
+    { "query": "abstract of the attention paper", "expect": ["abstract"] },
+    { "query": "what are the key findings", "expect": ["findings"] },
+    { "query": "summarize the main results", "expect": ["findings", "prefix sharing"] },
+    { "query": "tell me about the experiment setup", "expect": ["in our tests", "benchmarks 2026"] }
+  ],
+  "off_topic": [
+    "how often should I water succulents",
+    "what dosage of vitamin d should I take daily",
+    "who won the champions league final",
+    "presidential election polling averages 2026",
+    "installing kubernetes cluster on raspberry pi",
+    "best sourdough bread recipe at home",
+    "exercises for lower back pain",
+    "blorp glarp snorf"
+  ]
+}
