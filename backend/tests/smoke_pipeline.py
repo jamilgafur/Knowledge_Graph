@@ -261,6 +261,63 @@ check("chat sessions listed", {"s-old", "s-new"} <= set(listed))
 check("session counts its messages", listed["s-new"]["messages"] == 1)
 check("most recently active session first", session_list()[0]["id"] == "s-new")
 
+# --- citations carry a support flag, and unsupported ones never steer the usage graph ---
+import app.chat as chatmod  # noqa: E402
+
+
+class _AdaptStub:
+    def __init__(self) -> None:
+        self.cites: list[list[str]] = []
+
+    def record(self, kind: str, slugs: list[str], session: str | None = None) -> None:
+        if kind == "cite":
+            self.cites.append(slugs)
+
+
+async def _ask_llm(prompt, **kw):
+    return "The G band appears at 1580 cm-1 [1]. Electrons are green [2]."
+
+
+async def _ask_search(q, **kw):
+    return [
+        {
+            "parent_id": None,
+            "chunk_id": 701,
+            "note_slug": "g-note",
+            "title": "G",
+            "path": "g.md",
+            "page": 3,
+            "text": "The G band appears at 1580 cm-1 in graphene.",
+            "snippet": "The G band appears",
+            "score": 0.9,
+            "signals": ["term"],
+        },
+        {
+            "parent_id": None,
+            "chunk_id": 702,
+            "note_slug": "g-note",
+            "title": "G",
+            "path": "g.md",
+            "page": 4,
+            "text": "Raman spectroscopy probes vibrational modes.",
+            "snippet": "Raman spectroscopy",
+            "score": 0.8,
+            "signals": ["term"],
+        },
+    ]
+
+
+_orig_llm, _orig_srch, _orig_adapt = chatmod.llm_chat, chatmod.search, chatmod.adapt
+_stub = _AdaptStub()
+chatmod.llm_chat, chatmod.search, chatmod.adapt = _ask_llm, _ask_search, _stub
+try:
+    _ask = asyncio.run(chatmod.ask("what is the g band?", "s-ask"))
+finally:
+    chatmod.llm_chat, chatmod.search, chatmod.adapt = _orig_llm, _orig_srch, _orig_adapt
+check("grounded citation is supported", _ask["citations"][0]["supported"] is True)
+check("hallucinated citation is flagged", _ask["citations"][1]["supported"] is False)
+check("unsupported citation never steers the usage graph", _stub.cites == [["g-note"]])
+
 # --- a document breaks down into structured parts (idea / method / metric / related-work / ...) ---
 from app.ingest import drill as drill_mod  # noqa: E402
 

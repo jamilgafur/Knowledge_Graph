@@ -29,6 +29,42 @@ def composite_query(message: str, history: list[dict]) -> str:
     return f"{message}\n{recent}" if recent.strip() else message
 
 
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def _content_words(text: str) -> set[str]:
+    """Lowercased content terms: stopwords and 1-char noise dropped (same rule as FTS terms)."""
+    from .retrieval import _STOP
+
+    return {
+        w.strip(".,;:!?()[]\"'`")
+        for w in text.lower().split()
+        if w.strip(".,;:!?()[]\"'`") and (len(w) > 1 or ord(w[0]) > 127) and w.lower() not in _STOP
+    }
+
+
+def citation_support(answer: str, n: int, passage: str) -> bool:
+    """True when an answer sentence citing [n] draws its content words from the cited passage
+    (containment >= 0.5 with a 2-word floor; a 1-word sentence needs that word), and every
+    numeric figure it states appears there (a fabricated metric is unsupported however many
+    words match). An unsupported citation is flagged and must not feed the usage graph — a
+    wrong [n] is noise, not signal. shortcut: two-step rule instead of ragflow's graded
+    threshold descent, upgrade if short-sentence false positives show up in practice. Pure."""
+    pwords = _content_words(passage)
+    pnums = set(re.findall(r"\d+(?:\.\d+)?%?", passage))
+    for sent in _SENT_SPLIT.split(answer):
+        if f"[{n}]" not in sent:
+            continue
+        clean = re.sub(r"\[\d+\]", " ", sent)
+        if set(re.findall(r"\d+(?:\.\d+)?%?", clean)) - pnums:
+            continue  # sentence states a figure the passage never made
+        swords = _content_words(clean)
+        matched = len(swords & pwords)
+        if matched and (matched >= 2 or len(swords) == 1) and matched / len(swords) >= 0.5:
+            return True
+    return False
+
+
 async def ask(message: str, session_id: str | None = None) -> dict:
     """One grounded chat turn: retrieve passages, answer with [n] citations, persist both turns.
     Returns {session_id, answer, citations}; citations[] carries only the passages the answer
@@ -61,19 +97,26 @@ async def ask(message: str, session_id: str | None = None) -> dict:
     no_ctx = "(no relevant passages found)"
     prompt = f"Conversation so far:\n{hist_txt}\n\nContext passages:\n{ctx or no_ctx}\n\nQuestion: {message}"
     answer = await llm_chat(prompt, purpose="chat", subject=sid, system=SYSTEM)
-    citations = [
-        {
-            "n": i + 1,
-            "note_slug": h["note_slug"],
-            "path": h["path"],
-            "page": h["page"],
-            "snippet": h["snippet"],
-        }
-        for i, h in enumerate(kept)
-        if re.search(rf"\[{i + 1}\]", answer)
-    ]
-    # cited notes are the strongest usage signal: the LLM grounded an answer in them
-    adapt.record("cite", [c["note_slug"] for c in citations if c.get("note_slug")], session=sid)
+    citations = []
+    for i, h in enumerate(kept):
+        if not re.search(rf"\[{i + 1}\]", answer):
+            continue
+        citations.append(
+            {
+                "n": i + 1,
+                "note_slug": h["note_slug"],
+                "path": h["path"],
+                "page": h["page"],
+                "snippet": h["snippet"],
+                # does the answer sentence that cites [n] actually draw on the passage?
+                "supported": citation_support(answer, i + 1, h["text"]),
+            }
+        )
+    # cited notes are the strongest usage signal: the LLM grounded an answer in them —
+    # unsupported citations are noise and must not steer the evolving graph
+    adapt.record(
+        "cite", [c["note_slug"] for c in citations if c.get("note_slug") and c["supported"]], session=sid
+    )
     db.run("INSERT INTO chat_messages(session_id, role, content) VALUES (?,?,?)", (sid, "user", message))
     db.run(
         "INSERT INTO chat_messages(session_id, role, content, citations_json) VALUES (?,?,?,?)",

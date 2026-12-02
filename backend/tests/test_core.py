@@ -738,6 +738,27 @@ check(
     "query context is capped",
     len(composite_query("q", _big)) == len("q\n") + QUERY_CONTEXT_CHARS,
 )
+
+# --- citation support: an answer sentence must draw its words from the cited passage ---
+from app.chat import citation_support  # noqa: E402
+
+_pa = "Prefix sharing across requests cuts time-to-first-token by up to 40% in our tests."
+check("grounded citation passes", citation_support("Prefix sharing cuts time-to-first-token [1].", 1, _pa))
+check("hallucinated claim is unsupported", not citation_support("Electrons are always green [1].", 1, _pa))
+check(
+    "fabricated figure is unsupported",
+    not citation_support("Prefix sharing cuts latency by 90% [1].", 1, _pa),
+)
+check(
+    "cited figure from the passage passes",
+    citation_support("Prefix sharing cuts latency by 40% [1].", 1, _pa),
+)
+check("no marker is unsupported", not citation_support("Prefix sharing cuts latency.", 1, _pa))
+check(
+    "1-word sentence needs that word",
+    citation_support("Raman [1]?", 1, "raman spectroscopy")
+    and not citation_support("Xrd [1]?", 1, "raman spectroscopy"),
+)
 check("small parent is its own child", subsplit("tiny text", 500) == [(0, "tiny text")])
 check(
     "punctuation-free run stays whole (tables)",
