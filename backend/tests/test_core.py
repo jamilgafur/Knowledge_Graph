@@ -723,6 +723,21 @@ check(
     "children tile the parent (only whitespace between them)",
     all(_pc[o1 + len(t1) : o2].strip() == "" for (o1, t1), (o2, _) in zip(_kids, _kids[1:])),
 )
+
+# --- composite chat query: follow-ups retrieve against the conversation tail ---
+from app.chat import QUERY_CONTEXT_CHARS, composite_query  # noqa: E402
+
+check("first turn queries the message alone", composite_query("what is raman?", []) == "what is raman?")
+_h = [{"role": "user", "content": "raman band findings"}, {"role": "assistant", "content": "the D band"}]
+check(
+    "follow-up queries carry the conversation tail",
+    composite_query("and the second one?", _h).endswith("the D band"),
+)
+_big = [{"role": "user", "content": "x" * (QUERY_CONTEXT_CHARS * 2)}]
+check(
+    "query context is capped",
+    len(composite_query("q", _big)) == len("q\n") + QUERY_CONTEXT_CHARS,
+)
 check("small parent is its own child", subsplit("tiny text", 500) == [(0, "tiny text")])
 check(
     "punctuation-free run stays whole (tables)",

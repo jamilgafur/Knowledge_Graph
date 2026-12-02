@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Composite chat retrieval query (gretta): follow-up turns retrieve against the message plus
+  the last 1,200 chars of conversation, so "and what about the second one?" finds the
+  document it refers to instead of junk (measured live: message alone ranked `readme.txt`
+  first; with the conversation tail the right file ranked first).
 - Parent/child chunks (ragflow's small-to-big retrieval): documents tile into context
   parents, each parent into sentence-boundary children (`child_chars`, default 500).
   Children carry the vectors + FTS rows and match precisely; `search(expand=True)` swaps a
