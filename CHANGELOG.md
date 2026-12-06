@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Ingest runs without a generator (Tier 0): when no chat model is configured, the model is
+  down, or it replies with nothing usable, note synthesis degrades to an extractive note built
+  from the document's own words (own title + first sentences) instead of failing the file — a
+  brain still indexes and serves on embeddings alone. Wikilinks and suggested tags stay empty
+  so nothing dangles.
 - Two-phase tagging (local IDF first, LLM for leftovers): a corpus-wide retag now decides
   the clear cases locally — full IDF-weighted term containment applies, zero overlap clears
   — and sends only the ambiguous middle to the judge LLM. Measured live: a retag of the

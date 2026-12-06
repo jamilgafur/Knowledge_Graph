@@ -7,7 +7,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-from .. import db, identity
+from .. import config, db, identity
 from ..ollama_client import chat, embed
 
 MAX_INPUT_CHARS = 12000  # 8B context discipline: summarize long docs from head+tail
@@ -70,11 +70,49 @@ def frontmatter(fields: dict) -> str:
     return "\n".join(lines)
 
 
+def _first_sentences(text: str, max_chars: int = 300, max_sentences: int = 2) -> str:
+    """Leading prose as a summary stand-in: whitespace-collapsed, cut after a couple of sentence
+    boundaries (or max_chars), whichever comes first. Pure."""
+    flat = re.sub(r"\s+", " ", (text or "")).strip()
+    if not flat:
+        return ""
+    cut = len(flat)
+    seen = 0
+    for m in re.finditer(r"[.!?](?=\s|$)", flat):
+        seen += 1
+        cut = m.end()
+        if seen >= max_sentences:
+            break
+    return flat[:cut].strip()[:max_chars].strip()
+
+
+def extractive_note(text: str, title_hint: str = "") -> dict:
+    """Tier-0 note when no generator is available (model off, down, or unparseable reply): a
+    readable note built from the document's own words. Pure — no model call, no I/O. Same shape
+    as the synthesized note so write_note() consumes it unchanged."""
+    title = (title_hint or "").strip() or "untitled"
+    summary = _first_sentences(text)
+    body = f"# {title}\n\n{summary}\n\n".rstrip() + "\n"
+    return {
+        "title": title,
+        "summary": summary,
+        "body_md": body,
+        "wikilinks": [],
+        "suggested_tags": [],
+        "generated": False,  # provenance: no model wrote this note
+    }
+
+
 async def synthesize_note(file_row, text: str, known_titles: list[str]) -> dict:
     """One LLM call turning a file's text into {title, summary, body_md, wikilinks, suggested_tags}.
     Long input is truncated head+tail (MAX_INPUT_CHARS). A non-JSON reply degrades to the file's
-    own title and empty fields; wikilinks are kept only when they match a known title
-    (case-insensitively), so links never dangle."""
+    own title; wikilinks are kept only when they match a known title (case-insensitively), so
+    links never dangle.
+
+    Runs without a generator (Tier 0): when no chat model is configured, the model is down, or it
+    replies with nothing usable, the note is built extractively from the document's own words
+    instead of failing the file — so a brain still indexes and serves on embeddings alone."""
+    title_hint = file_row["title"] or Path(file_row["path"]).stem
     content = (
         text
         if len(text) <= MAX_INPUT_CHARS
@@ -85,20 +123,27 @@ async def synthesize_note(file_row, text: str, known_titles: list[str]) -> dict:
             + text[-MAX_INPUT_CHARS // 3 :]
         )
     )
-    raw = await chat(
-        PROMPT.format(
-            title=file_row["title"] or file_row["path"],
-            known_titles=", ".join(known_titles[-200:]) or "(none yet)",
-            content=content,
-        ),
-        purpose="synthesize_note",
-        subject=file_row["path"],
-    )
+    if not config.get()["models"].get("chat"):
+        return extractive_note(text, title_hint)  # generator disabled: no model call at all
+    try:
+        raw = await chat(
+            PROMPT.format(
+                title=file_row["title"] or file_row["path"],
+                known_titles=", ".join(known_titles[-200:]) or "(none yet)",
+                content=content,
+            ),
+            purpose="synthesize_note",
+            subject=file_row["path"],
+        )
+    except Exception:  # generator down: degrade to extractive, never fail the file
+        return extractive_note(text, title_hint)
     try:
         data = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
     except (ValueError, json.JSONDecodeError):
         data = {}
-    title = (data.get("title") or file_row["title"] or Path(file_row["path"]).stem).strip()
+    if not data.get("title") and not data.get("summary"):
+        return extractive_note(text, title_hint)  # unparseable reply: extractive beats blank
+    title = (data.get("title") or title_hint).strip()
     summary = (data.get("summary") or "").strip()
     key_points = [str(p) for p in data.get("key_points", [])][:8]
     existing = {t.lower(): t for t in known_titles}
@@ -119,6 +164,7 @@ async def synthesize_note(file_row, text: str, known_titles: list[str]) -> dict:
         "body_md": body,
         "wikilinks": wikilinks,
         "suggested_tags": [t for t in tags if t],
+        "generated": True,
     }
 
 

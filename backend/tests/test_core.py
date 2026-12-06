@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.ingest.chunker import _split_headings, chunk_text
 from app.ingest.drill import parse_ideas
-from app.ingest.notes import slugify
+from app.ingest.notes import extractive_note, slugify
 from app.ingest.scanner import _ignored, diff, safe_upload_name
 
 ok = 0
@@ -86,6 +86,54 @@ check("slug basic", slugify("Attention Is All You Need!") == "attention-is-all-y
 check("slug strips unicode", slugify("Café Über Étude.pdf") == "cafe-uber-etudepdf")
 check("slug empty -> untitled", slugify("!!!") == "untitled")
 check("slug len cap", len(slugify("x " * 200)) <= 80)
+
+# --- Tier-0 extractive note (no generator) ---
+_e = extractive_note("First sentence here. Second one follows. Third should be cut.", "My Doc")
+check("extractive title falls back to hint", _e["title"] == "My Doc")
+check("extractive summary takes two sentences", _e["summary"] == "First sentence here. Second one follows.")
+check("extractive has no model fields", _e["wikilinks"] == [] and _e["suggested_tags"] == [])
+check("extractive claims no generator", _e["generated"] is False)
+check(
+    "extractive body carries title + summary",
+    _e["body_md"].startswith("# My Doc") and _e["summary"] in _e["body_md"],
+)
+check("extractive empty text -> empty summary", extractive_note("", "T")["summary"] == "")
+check("extractive no hint -> untitled", extractive_note("Some text. More.", "")["title"] == "untitled")
+_long = extractive_note("word " * 200, "L")
+check("extractive summary is bounded", len(_long["summary"]) <= 300)
+
+# --- synthesize_note must survive a missing/down generator (never fail the file) ---
+import asyncio  # noqa: E402
+
+from app.ingest import notes as _notes  # noqa: E402
+
+_file_row = {"title": "Report", "path": "docs/report.md"}
+
+
+async def _raising_chat(*a, **kw):
+    raise RuntimeError("ollama down")
+
+
+_orig_chat = _notes.chat
+_notes.chat = _raising_chat
+try:
+    _s = asyncio.run(_notes.synthesize_note(_file_row, "Alpha is here. Beta follows. Gamma.", []))
+finally:
+    _notes.chat = _orig_chat
+check("down generator -> extractive note, no raise", _s["summary"] == "Alpha is here. Beta follows.")
+check("down generator keeps the file title", _s["title"] == "Report")
+check("degraded note claims no generator", _s["generated"] is False)
+
+# generator disabled via config -> no model call, extractive note
+from app import config as _cfg  # noqa: E402
+
+_saved = _cfg.get()["models"]["chat"]
+_cfg.get()["models"]["chat"] = ""
+try:
+    _d = asyncio.run(_notes.synthesize_note(_file_row, "One. Two. Three.", []))
+finally:
+    _cfg.get()["models"]["chat"] = _saved
+check("disabled generator -> extractive note", _d["summary"] == "One. Two.")
 
 # --- drill idea parsing ---
 good = parse_ideas(

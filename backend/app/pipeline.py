@@ -254,7 +254,7 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
         synth,
         existing_note_id=prior["id"] if prior else None,
         tags=synth["suggested_tags"],
-        model=cfg["models"]["chat"],
+        model=cfg["models"]["chat"] if synth.get("generated", True) else "",
     )
     # 5. note embedding + tag proposals
     await notes.embed_note(note_id, synth["title"], synth["summary"])
