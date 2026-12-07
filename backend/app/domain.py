@@ -104,9 +104,10 @@ def overview(limit: int = 50) -> dict:
             "label": r["label"],
             "summary": r["summary"],
             "size": r["size"],
+            "level": r["level"] or 0,
             "members": json.loads(r["members_json"] or "[]")[:8],
         }
-        for r in db.q("SELECT * FROM communities ORDER BY size DESC LIMIT 10")
+        for r in db.q("SELECT * FROM communities ORDER BY level, size DESC LIMIT 12")
     ]
     return {
         "stats": {

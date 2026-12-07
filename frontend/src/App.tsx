@@ -6,6 +6,7 @@ import { api, getProject, setProject, Project } from './api';
 // the shell + the active page instead of all ten.
 const MapPage = lazy(() => import('./pages/Map'));
 const Review = lazy(() => import('./pages/Review'));
+const Claims = lazy(() => import('./pages/Claims'));
 const Notes = lazy(() => import('./pages/Notes'));
 const NoteDetail = lazy(() => import('./pages/NoteDetail'));
 const Search = lazy(() => import('./pages/Search'));
@@ -22,6 +23,7 @@ const NAV: { label: string; links: [string, string, string][] }[] = [
     links: [
       ['/map', 'Map', 'M8 2.5v3M4 5.5h8M4 5.5v2h8v-2M2.5 9.5h3v2h-3zM6.5 9.5h3v2h-3zM10.5 9.5h3v2h-3zM4 7.5v2M8 7.5v2M12 7.5v2'],
       ['/review', 'Review', 'M9.2 1.6 3.6 8.8H7l-.9 5.6 5.9-7.4H8.3z'],
+      ['/claims', 'Claims', 'M3 2.5h7l3 3v8H3zM9.5 2.8V6h3M5.2 8.5h5.6M5.2 11h3.5'],
       ['/notes', 'Notes', 'M4 2.2h4.8L12 5.4v8.4H4zM8.8 2.4v3.2h3.2M6 8.6h4M6 11.2h4'],
       ['/search', 'Search', 'M2.8 7.2a4.4 4.4 0 1 0 8.8 0 4.4 4.4 0 0 0-8.8 0M10.4 10.4 13.6 13.6'],
       ['/chat', 'Chat', 'M2.5 3.5h11v7.5H6.8L3.7 13.4V11H2.5zM5 7.2h6'],
@@ -101,6 +103,7 @@ export default function App() {
             <Route path="/map" element={<MapPage />} />
             <Route path="/graph" element={<Navigate to="/map" replace />} />
             <Route path="/review" element={<Review />} />
+            <Route path="/claims" element={<Claims />} />
             <Route path="/notes" element={<Notes />} />
             <Route path="/notes/:slug" element={<NoteDetail />} />
             <Route path="/search" element={<Search />} />

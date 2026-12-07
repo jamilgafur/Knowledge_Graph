@@ -29,7 +29,9 @@ async def _post(url: str, payload: dict) -> dict:
                 r = await client.post(url, json=payload)
                 r.raise_for_status()
                 return r.json()
-        except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout) as e:
+        except httpx.TransportError as e:
+            # any transport failure (connect, read/write mid-response, pool) is transient when
+            # ollama swaps models under VRAM pressure — retry with backoff
             last_err = e
             await asyncio.sleep(backoff * (attempt + 1))
         except httpx.HTTPStatusError as e:

@@ -87,6 +87,48 @@ CREATE TABLE IF NOT EXISTS edges (
   PRIMARY KEY (src_note, dst_note, kind)
 );
 
+-- AI-extracted claim layer: LLM relation claims staged with their raw terms and provenance.
+-- Endpoints are normalized downstream (app/normalize.py) and only confirmed claims are
+-- promoted into edges — an unmatchable claim is kept, never dropped, never auto-merged.
+CREATE TABLE IF NOT EXISTS claims (
+  id INTEGER PRIMARY KEY,
+  src_text TEXT NOT NULL,
+  dst_text TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  quote TEXT DEFAULT '',
+  confidence REAL DEFAULT 0.7,
+  source TEXT DEFAULT '',            -- source note slug the claim was extracted from
+  src_note INTEGER REFERENCES notes(id) ON DELETE SET NULL,
+  dst_note INTEGER REFERENCES notes(id) ON DELETE SET NULL,
+  match_kind TEXT DEFAULT '',        -- exact | fuzzy | '' (unresolved)
+  status TEXT DEFAULT 'proposed',    -- proposed | confirmed | rejected
+  created_at TEXT DEFAULT (datetime('now'))
+);
+
+-- recurring multi-hop claim chains across documents (reverse-pattern discovery)
+CREATE TABLE IF NOT EXISTS patterns (
+  key TEXT PRIMARY KEY,              -- "kind1>kind2"
+  label TEXT DEFAULT '',
+  support INTEGER DEFAULT 0,         -- distinct source documents exhibiting the chain
+  examples_json TEXT DEFAULT '[]',
+  created_at TEXT DEFAULT (datetime('now'))
+);
+
+-- enrichment bridge: external concept summaries (Wikipedia), kept SEPARATE from notes and
+-- bridged to canonical terms downstream — the contextual layer, never merged blindly
+CREATE TABLE IF NOT EXISTS external_concepts (
+  id INTEGER PRIMARY KEY,
+  term TEXT NOT NULL,
+  source TEXT DEFAULT 'wikipedia',
+  url TEXT DEFAULT '',
+  summary TEXT DEFAULT '',
+  note_id INTEGER REFERENCES notes(id) ON DELETE SET NULL,
+  match_kind TEXT DEFAULT '',
+  status TEXT DEFAULT 'proposed',
+  created_at TEXT DEFAULT (datetime('now')),
+  UNIQUE(term, source)
+);
+
 CREATE TABLE IF NOT EXISTS llm_runs (
   id INTEGER PRIMARY KEY,
   ts TEXT DEFAULT (datetime('now')),
@@ -165,6 +207,7 @@ CREATE TABLE IF NOT EXISTS communities (
   summary TEXT DEFAULT '',
   members_json TEXT DEFAULT '[]',      -- member note slugs
   size INTEGER DEFAULT 0,
+  level INTEGER DEFAULT 0,             -- 0 = coarse (all edges), 1 = fine (strong links only)
   created_at TEXT DEFAULT (datetime('now'))
 );
 

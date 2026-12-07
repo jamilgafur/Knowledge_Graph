@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 
-from . import adapt, config, db
+from . import adapt, config, db, querylib
 from .audit import audit
 from .ollama_client import chat as llm_chat
 from .retrieval import search
@@ -66,10 +66,13 @@ def citation_support(answer: str, n: int, passage: str) -> bool:
 
 
 async def ask(message: str, session_id: str | None = None) -> dict:
-    """One grounded chat turn: retrieve passages, answer with [n] citations, persist both turns.
-    Returns {session_id, answer, citations}; citations[] carries only the passages the answer
-    actually referenced (note slug, path, page, snippet). Omit session_id to start a new chat;
-    an unknown id is created rather than failing."""
+    """One grounded chat turn: plan -> template query -> grounded answer with [n] citations,
+    persist both turns. The planner (one small structured call) picks 1-3 query templates
+    from app/querylib.py — fixed read-only executors — so graph questions (paths, claims,
+    patterns, corpus themes) get graph answers; free hybrid retrieval is the fallback when
+    no template fits or the planner is down. Returns {session_id, answer, citations};
+    citations[] carries only the passages the answer actually referenced (note slug, path,
+    page, snippet). Omit session_id to start a new chat; an unknown id is created."""
     sid = session_id or uuid.uuid4().hex[:12]
     db.run("INSERT OR IGNORE INTO chat_sessions(id) VALUES (?)", (sid,))  # unknown ids must not FK-fail
     top_k = config.get()["chat_top_k"]
@@ -77,23 +80,38 @@ async def ask(message: str, session_id: str | None = None) -> dict:
     rows = db.q("SELECT role, content FROM chat_messages WHERE session_id=? ORDER BY id DESC LIMIT 6", (sid,))
     history = list(reversed(rows))
     hist_txt = "\n".join(f"{r['role']}: {r['content']}" for r in history)
-    # small-to-big (ragflow parent/child): children match precisely, the LLM reads the parent;
-    # search() returns one hit per parent passage
-    hits = await search(composite_query(message, history), limit=top_k, expand=True)
+    query = composite_query(message, history)
+    # template-first (talk ch. 10): the LLM fills parameters of fixed executors, never
+    # writes queries. A dead planner degrades to plain retrieval, never fails the turn.
+    hits: list[dict] = []
+    try:
+        plan_raw = await llm_chat(
+            querylib.planner_prompt(query), purpose="chat_plan", subject=sid, temperature=0.0
+        )
+        plan = querylib.parse_plan(plan_raw)
+    except Exception:
+        plan = []
+    for name, params in plan:
+        got = await querylib.run(name, params)
+        hits.extend(got)
+    if not hits:  # small-to-big (ragflow parent/child): children match, the LLM reads the parent
+        hits = await search(query, limit=top_k, expand=True)
     kept: list[dict] = []
-    blocks: list[str] = []
+    parts: list[str] = []
     used = 0
     for h in hits:  # ranked order: the weakest tail is what gets dropped at the cap
         block = (
-            f"[{len(kept) + 1}] (note: {h['note_slug'] or h['title']},"
-            f" file: {h['path']}, page {h['page']})\n{h['text']}"
+            f"[{len(kept) + 1}] (note: {h['note_slug'] or '(graph)'}"
+            + (f", file: {h['path']}" if h.get("path") else "")
+            + (f", page {h['page']}" if h.get("page") else "")
+            + f")\n{h['text']}"
         )
         if used + len(block) > CHAT_CONTEXT_CHARS:
             break
         used += len(block) + 2
         kept.append(h)
-        blocks.append(block)
-    ctx = "\n\n".join(blocks)
+        parts.append(block)
+    ctx = "\n\n".join(parts)
     no_ctx = "(no relevant passages found)"
     prompt = f"Conversation so far:\n{hist_txt}\n\nContext passages:\n{ctx or no_ctx}\n\nQuestion: {message}"
     answer = await llm_chat(prompt, purpose="chat", subject=sid, system=SYSTEM)
@@ -105,8 +123,8 @@ async def ask(message: str, session_id: str | None = None) -> dict:
             {
                 "n": i + 1,
                 "note_slug": h["note_slug"],
-                "path": h["path"],
-                "page": h["page"],
+                "path": h.get("path", ""),
+                "page": h.get("page"),
                 "snippet": h["snippet"],
                 # does the answer sentence that cites [n] actually draw on the passage?
                 "supported": citation_support(answer, i + 1, h["text"]),

@@ -15,6 +15,7 @@ import math
 from collections import defaultdict
 
 from . import db
+from . import enrich as enrichmod
 from .audit import audit
 from .ingest.triples import normalize_predicate
 from .ollama_client import chat
@@ -46,15 +47,16 @@ snake_case (null when the link is noise), and a one-sentence reason:
 # ---------- pure graph cores ----------
 
 
-def detect_communities(edge_rows: list[tuple[int, int, float]]) -> dict[int, int]:
+def detect_communities(edge_rows: list[tuple[int, int, float]], min_weight: float = 0.0) -> dict[int, int]:
     """Label propagation over an undirected weighted edge list (pure): every node takes the
     label with the strongest total link weight among its neighbors, iterating in sorted
-    (deterministic) order until stable (max 20 passes). Returns node -> community key (the
-    smallest node id of its cluster)."""
+    (deterministic) order until stable (max 20 passes). Edges below min_weight are ignored —
+    the same graph at different weight floors yields the coarse/fine community levels.
+    Returns node -> community key (the smallest node id of its cluster)."""
     adj: dict[int, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     nodes: set[int] = set()
     for a, b, w in edge_rows:
-        if a == b:
+        if a == b or float(w or 1.0) < min_weight:
             continue
         adj[a][b] += max(0.0, float(w or 1.0))
         adj[b][a] += max(0.0, float(w or 1.0))
@@ -119,49 +121,61 @@ def _load_edges() -> list[tuple[int, int, float]]:
     ]
 
 
+STRONG_WEIGHT = 0.8  # "fine" level keeps only strong links; below it the coarse level merges on
+
+
 async def rebuild_communities() -> dict:
-    """Cluster the graph and rewrite the community layer wholesale (communities table).
-    Up to MAX_SUMMARIES clusters get an LLM label/summary; the rest fall back to member
-    titles so the layer is always present. Returns counts for the audit trail."""
-    groups: dict[int, list[int]] = defaultdict(list)
-    for n, key in detect_communities(_load_edges()).items():
-        groups[key].append(n)
-    clusters = sorted(
-        (sorted(members) for members in groups.values() if len(members) >= MIN_COMMUNITY),
-        key=lambda m: (-len(m), m[0]),
-    )
+    """Cluster the graph at two weight resolutions and rewrite the community layer wholesale
+    (communities table): level 0 over every edge (coarse themes), level 1 over strong links
+    only (fine sub-themes). Up to MAX_SUMMARIES clusters across both levels get an LLM
+    label/summary (coarse first — it is what global questions need); the rest fall back to
+    member titles so the layer is always present. Returns counts for the audit trail."""
     meta = {r["id"]: r for r in db.q("SELECT id, slug, title, summary FROM notes WHERE stale=0")}
+    edges = _load_edges()
     rows, summarized = [], 0
-    for members in clusters:
-        mids = [m for m in members if m in meta]
-        if len(mids) < MIN_COMMUNITY:
-            continue
-        notes = "\n".join(f"- {meta[m]['title']}: {(meta[m]['summary'] or '')[:160]}" for m in mids)
-        label, summary = " + ".join(meta[m]["title"] for m in mids[:2])[:80], ""
-        if summarized < MAX_SUMMARIES:
-            try:
-                raw = await chat(
-                    SUMMARY_PROMPT.format(notes=notes), purpose="community_summary", subject=str(mids[0])
-                )
-                data = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
-                label = str(data.get("label") or label)[:80]
-                summary = str(data.get("summary") or "")[:400]
-                summarized += 1
-            except Exception:  # degraded summary beats no summary; keep the fallback
-                pass
-        rows.append(
-            (
-                str(mids[0]),
-                label,
-                summary,
-                json.dumps([meta[m]["slug"] for m in mids]),
-                len(mids),
-            )
+    for level, min_weight in ((0, 0.0), (1, STRONG_WEIGHT)):
+        groups: dict[int, list[int]] = defaultdict(list)
+        for n, key in detect_communities(edges, min_weight).items():
+            groups[key].append(n)
+        clusters = sorted(
+            (sorted(members) for members in groups.values() if len(members) >= MIN_COMMUNITY),
+            key=lambda m: (-len(m), m[0]),
         )
+        for members in clusters:
+            mids = [m for m in members if m in meta]
+            if len(mids) < MIN_COMMUNITY:
+                continue
+            notes = "\n".join(f"- {meta[m]['title']}: {(meta[m]['summary'] or '')[:160]}" for m in mids)
+            label, summary = " + ".join(meta[m]["title"] for m in mids[:2])[:80], ""
+            if summarized < MAX_SUMMARIES:
+                try:
+                    raw = await chat(
+                        SUMMARY_PROMPT.format(notes=notes),
+                        purpose="community_summary",
+                        subject=str(mids[0]),
+                    )
+                    data = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
+                    label = str(data.get("label") or label)[:80]
+                    summary = str(data.get("summary") or "")[:400]
+                    summarized += 1
+                except Exception:  # degraded summary beats no summary; keep the fallback
+                    pass
+            rows.append(
+                (
+                    f"{level}:{mids[0]}",  # key includes the level: both levels may pick the same root
+                    label,
+                    summary,
+                    json.dumps([meta[m]["slug"] for m in mids]),
+                    len(mids),
+                    level,
+                )
+            )
     with db.conn() as c:
         c.execute("DELETE FROM communities")
         c.executemany(
-            "INSERT INTO communities(key, label, summary, members_json, size) VALUES (?,?,?,?,?)", rows
+            "INSERT INTO communities(key, label, summary, members_json, size, level)"
+            " VALUES (?,?,?,?,?,?)",
+            rows,
         )
     return {"communities": len(rows), "summarized": summarized}
 
@@ -169,11 +183,13 @@ async def rebuild_communities() -> dict:
 async def predict_links() -> dict:
     """Link prediction: Adamic-Adar candidates -> one batched LLM judge -> 'inferred' edges.
     Inferred edges are rewritten wholesale each run, so an over-eager guess never persists
-    past the next consolidation. Returns counts for the audit trail."""
+    past the next consolidation — but the old set is deleted only together with the new
+    writes (a judge failure must not erase the previous guesses), and a guess never clobbers
+    a relation an LLM actually read from a source. Returns counts for the audit trail."""
     candidates = adamic_adar(_load_edges(), top_k=MAX_CANDIDATES)
-    with db.conn() as c:
-        c.execute("DELETE FROM edges WHERE kind='inferred' OR is_inferred=1")
     if not candidates:
+        with db.conn() as c:
+            c.execute("DELETE FROM edges WHERE kind='inferred' OR is_inferred=1")
         return {"candidates": 0, "inferred_edges": 0}
     meta = {r["id"]: (r["title"], r["slug"]) for r in db.q("SELECT id, title, slug FROM notes WHERE stale=0")}
     lines = [
@@ -192,15 +208,25 @@ async def predict_links() -> dict:
     max_score = max(s for _, _, s, _ in candidates) or 1.0
     written = 0
     with db.conn() as c:
+        # swap old guesses for new ones in ONE transaction: either both happen or neither
+        c.execute("DELETE FROM edges WHERE kind='inferred' OR is_inferred=1")
         for v in verdicts if isinstance(verdicts, list) else []:
             try:
                 i = int(v.get("i"))
-                a, b, score, shared = candidates[i]
-            except (TypeError, ValueError, IndexError, KeyError):
+            except (TypeError, ValueError):
                 continue
+            if not 0 <= i < len(candidates):  # a negative index would silently pick the wrong pair
+                continue
+            a, b, score, shared = candidates[i]
             rel = normalize_predicate(v.get("relation") or "")
             if not rel:
                 continue  # judged noise
+            # never clobber a relation read from a source (typed triples) with a guess
+            if c.execute(
+                "SELECT 1 FROM edges WHERE src_note=? AND dst_note=? AND kind=? AND is_inferred=0",
+                (a, b, rel),
+            ).fetchone():
+                continue
             conf = round(0.5 + 0.3 * (score / max_score), 3)
             c.execute(
                 "INSERT OR REPLACE INTO edges"
@@ -233,7 +259,9 @@ async def run(job) -> None:
     comm = await rebuild_communities()
     job.progress(0.6, "predicting links")
     links = await predict_links()
-    audit("system", "consolidate", "", {**comm, **links})
+    job.progress(0.85, "enriching concepts")
+    enr = await enrichmod.enrich()  # external concept layer (Wikipedia) — network, never fatal
+    audit("system", "consolidate", "", {**comm, **links, **enr})
     job.progress(
         1.0, f"consolidated: {comm['communities']} communities, {links['inferred_edges']} inferred links"
     )

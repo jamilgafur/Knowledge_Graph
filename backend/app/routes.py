@@ -113,6 +113,14 @@ class ReviewBody(BaseModel):
     action: str  # accept | reject
 
 
+class ClaimConfirmBody(BaseModel):
+    """POST /claims/{id}/confirm body: optional endpoint overrides (note titles or slugs)
+    for claims the normalizer could not bridge on its own."""
+
+    src: Optional[str] = None
+    dst: Optional[str] = None
+
+
 # ---------- users / folders ----------
 
 
@@ -185,6 +193,8 @@ def add_folder(body: FolderBody):
         row = identity.add_folder(identity.current_user.get(), body.name, body.path)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+    except sqlite3.IntegrityError as e:  # UNIQUE(user_slug, root): adding it twice is a 400, not a 500
+        raise HTTPException(400, "folder already registered") from e
     audit("user", "folder_add", row["root"], {"name": row["name"]})
     return row
 
@@ -520,6 +530,65 @@ def review_history(limit: int = Query(50, le=200), offset: int = 0):
     from . import review
 
     return review.history(limit, offset)
+
+
+# ---------- claims / patterns / enrichment (AI-layer review) ----------
+
+
+@api.get("/claims")
+def list_claims(status: str = "proposed", limit: int = Query(100, le=500)):
+    """AI-extracted claims with one status — 'proposed' (the review queue) by default.
+    Each row carries its raw terms, the bridged notes when known, and the quote evidence."""
+    from . import normalize
+
+    return normalize.queue(status, limit)
+
+
+@api.post("/claims/{cid}/confirm")
+def confirm_claim(cid: int, body: Optional[ClaimConfirmBody] = None):
+    """Confirm a proposed claim: optionally override either endpoint (note title or slug),
+    then it is bridged and projected into the graph as a typed edge."""
+    from . import normalize
+
+    try:
+        return normalize.confirm(cid, body.src if body else None, body.dst if body else None)
+    except KeyError:
+        raise HTTPException(404, "claim not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@api.post("/claims/{cid}/reject")
+def reject_claim(cid: int):
+    """Reject a proposed claim; it stays recorded (provenance) but never joins the graph."""
+    from . import normalize
+
+    try:
+        return normalize.reject(cid)
+    except KeyError:
+        raise HTTPException(404, "claim not found")
+
+
+@api.get("/patterns")
+def list_patterns():
+    """Relation chains that recur across several documents — mined weak signals."""
+    from . import patterns
+
+    return patterns.listing()
+
+
+@api.get("/enrichment")
+def list_enrichment(limit: int = Query(50, le=200)):
+    """External concept layer: Wikipedia summaries for claim terms, bridged to notes."""
+    from . import enrich
+
+    return enrich.listing(limit)
+
+
+@api.post("/enrichment")
+def run_enrichment():
+    """Queue the enrichment job (fetch external summaries for claim terms, bridge to notes)."""
+    return {"job_id": jobmod.submit("enrich", {})}
 
 
 @api.get("/notes/{slug}")

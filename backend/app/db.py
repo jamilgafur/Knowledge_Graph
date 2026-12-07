@@ -148,6 +148,10 @@ def _migrate(c: sqlite3.Connection) -> None:
         r[1] for r in c.execute("PRAGMA table_info(signals)").fetchall()
     }:
         c.execute("ALTER TABLE signals ADD COLUMN event TEXT DEFAULT ''")
+    cmcols = {r[1] for r in c.execute("PRAGMA table_info(communities)").fetchall()}
+    if cmcols and "level" not in cmcols:
+        # multi-resolution community layer (consolidate writes level 0 coarse + level 1 fine)
+        c.execute("ALTER TABLE communities ADD COLUMN level INTEGER DEFAULT 0")
     ecols = {r[1] for r in c.execute("PRAGMA table_info(edges)").fetchall()}
     if ecols and "confidence" not in ecols:
         # ALTER ADD COLUMN needs constant defaults, so created_at is backfilled after

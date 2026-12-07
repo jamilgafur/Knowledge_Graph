@@ -28,6 +28,10 @@ DEFAULTS = {
     # passage-level similarity runs lower than title/summary similarity for the same
     # relatedness, so cross-document links get their own (lower) bar
     "threshold_xdoc_edge": 0.65,
+    # claim-term -> canonical note bridging (app/normalize.py): at/above auto-links a claim,
+    # below it stays in the review queue. shortcut: calibrated on term-vs-title+summary
+    # embeddings of one corpus — re-measure if the embedding model changes
+    "threshold_claim_match": 0.8,
     "semantic_top_k": 5,
     "retag_shortlist": 150,
     "scan_interval_sec": 60,
@@ -85,20 +89,39 @@ def get() -> dict:
 
 
 def patch(updates: dict) -> dict:
-    """Merge updates, persist to the current user's TOML, return full config."""
-    cfg = get()
+    """Merge updates into the current user's OWN override file and return the full merged
+    config. Everything is validated BEFORE anything is written or cached (a rejected key must
+    leave no half-applied state), and only the updated keys are persisted — writing the merged
+    view would freeze current DEFAULTS/global values into the user file and silently shadow
+    later global edits."""
     for k, v in updates.items():
         if k not in DEFAULTS:
             raise ValueError(f"unknown setting: {k}")
-        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-            cfg[k].update(v)
-        elif isinstance(DEFAULTS[k], float) and isinstance(v, (int, float)):
-            cfg[k] = v
-        elif not isinstance(v, type(DEFAULTS[k])):
+        if isinstance(v, dict) and isinstance(DEFAULTS[k], dict):
+            continue
+        if isinstance(DEFAULTS[k], float) and isinstance(v, (int, float)):
+            continue
+        if not isinstance(v, type(DEFAULTS[k])):
             raise ValueError(f"{k} must be {type(DEFAULTS[k]).__name__}, got {type(v).__name__}")
+    # cross-field sanity on the merged result: these can hang or corrupt an ingest
+    cand = {**get(), **updates}
+    if isinstance(updates.get("models"), dict):
+        cand["models"] = {**get()["models"], **updates["models"]}
+    if cand["chunk_chars"] < 200:
+        raise ValueError("chunk_chars must be >= 200")
+    if not 0 <= cand["chunk_overlap"] < cand["chunk_chars"]:
+        raise ValueError("chunk_overlap must be >= 0 and < chunk_chars (a full-overlap step never advances)")
+    if cand["child_chars"] < 50:
+        raise ValueError("child_chars must be >= 50")
+    if cand["scan_batch_limit"] < 1:
+        raise ValueError("scan_batch_limit must be >= 1")
+    file_cfg = _read(config_path())
+    for k, v in updates.items():
+        if isinstance(v, dict) and isinstance(file_cfg.get(k), dict):
+            file_cfg[k].update(v)
         else:
-            cfg[k] = v
-    _write_toml(config_path(), cfg)
+            file_cfg[k] = v
+    _write_toml(config_path(), file_cfg)
     return load()
 
 

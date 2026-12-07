@@ -1,18 +1,18 @@
-"""Typed relation triples: (subject, predicate, object) edges between a note's parts.
+"""Typed relation triples: (subject, predicate, object) claims about a note's parts.
 
 Predicates are self-composing: the prompt feeds back the relation kinds the corpus already
 uses, and the model reuses one when it fits or mints a new snake_case kind — the ontology
 grows with the corpus instead of being fixed by us. Extraction runs after every drill and
-stores typed edges (kind = predicate) that survive the wholesale edge rebuilds, since those
-only replace the system-computed kinds (wikilink/semantic/xdoc/usage).
-"""
+writes into the CLAIMS layer (app/normalize.py): endpoints are bridged to canonical notes
+downstream, and only confirmed claims become typed edges in the graph. Unmatchable claims
+are kept proposed for review — an LLM claim never silently drops and never auto-merges."""
 
 from __future__ import annotations
 
 import json
 import re
 
-from .. import db
+from .. import config, db
 from ..audit import audit
 from ..ollama_client import chat
 
@@ -101,20 +101,24 @@ def resolve_triples(triples: list[dict], node_ids: dict[str, int]) -> list[dict]
 
 
 def known_predicates(limit: int = 20) -> list[str]:
-    """Relation kinds the corpus already uses, most frequent first — fed back into the
-    extraction prompt so the ontology is induced from the graph itself."""
+    """Relation kinds the corpus already uses (edges + staged claims), most frequent first —
+    fed back into the extraction prompt so the ontology is induced from the graph itself."""
     marks = ",".join("?" * len(BASE_KINDS))
     rows = db.q(
-        f"SELECT kind, COUNT(*) AS n FROM edges WHERE kind NOT IN ({marks})"
-        " GROUP BY kind ORDER BY n DESC, kind LIMIT ?",
+        f"SELECT kind, COUNT(*) AS n FROM (SELECT kind FROM edges UNION ALL SELECT kind FROM claims)"
+        f" WHERE kind NOT IN ({marks}) GROUP BY kind ORDER BY n DESC, kind LIMIT ?",
         (*sorted(BASE_KINDS), limit),
     )
     return [r["kind"] for r in rows]
 
 
 async def extract_and_store(slug: str) -> int:
-    """Extract typed relations between a note and its drilled parts, store them as edges.
-    Returns the edge count. Called after drill; a bad LLM reply stores nothing."""
+    """Extract typed relations between a note and its drilled parts into the claims layer,
+    then bridge endpoints downstream (app/normalize.py): exact matches auto-link into the
+    graph, fuzzy ones auto-link above threshold_claim_match, the rest stay proposed with
+    their suggestion for review. Returns the claim count. A bad LLM reply stores nothing."""
+    from .. import normalize
+
     note = db.one("SELECT * FROM notes WHERE slug=? AND stale=0", (slug,))
     if not note:
         raise ValueError(f"unknown note: {slug}")
@@ -143,21 +147,64 @@ async def extract_and_store(slug: str) -> int:
         purpose="extract_triples",
         subject=slug,
     )
-    triples = resolve_triples(parse_triples(raw), node_ids)
-    with db.conn() as c:
-        for t in triples:
-            c.execute(
-                "INSERT OR REPLACE INTO edges"
-                "(src_note, dst_note, kind, weight, evidence, confidence, is_inferred)"
-                " VALUES (?,?,?,?,?,?,0)",
+    # text-level self-loops and duplicate claims are noise; everything else is kept —
+    # a claim that matches nothing stays staged instead of vanishing
+    kept, seen = [], set()
+    for t in parse_triples(raw):
+        key = (t["subject"].lower(), t["predicate"], t["object"].lower())
+        if t["subject"].lower() == t["object"].lower() or key in seen:
+            continue
+        seen.add(key)
+        kept.append(t)
+    candidates = normalize.candidate_index()
+    exact_keys = {
+        (t["subject"].lower(), t["predicate"], t["object"].lower())
+        for t in resolve_triples(kept, candidates)
+    }
+    pending = [
+        t for t in kept if (t["subject"].lower(), t["predicate"], t["object"].lower()) not in exact_keys
+    ]
+    # one embed call bridges every unmatched term; below-bar hits come back as suggestions
+    fuzzy = await normalize.match_fuzzy([x for t in pending for x in (t["subject"], t["object"])])
+    threshold = config.get()["threshold_claim_match"]
+    db.run("DELETE FROM claims WHERE source=?", (slug,))
+    stored = 0
+    for t in kept:
+        ids = [normalize.match_exact(x, candidates) for x in (t["subject"], t["object"])]
+        kinds = ["exact" if i else "" for i in ids]
+        for i, term in enumerate((t["subject"], t["object"])):
+            if ids[i]:
+                continue
+            hit = fuzzy.get(term.strip())
+            if hit:
+                ids[i], kinds[i] = hit[0], "fuzzy"
+        if ids[0] and ids[1] and ids[0] == ids[1]:
+            continue  # bridged both ends onto one note: a self-loop, not a relation
+        match_kind = "" if "" in kinds else ("fuzzy" if "fuzzy" in kinds else "exact")
+        verdict = "review"
+        if match_kind:
+            sims = [1.0 if k == "exact" else fuzzy.get(x.strip(), (None, 0.0))[1] for k, x in zip(kinds, (t["subject"], t["object"]))]
+            verdict = "auto" if all(normalize.decide(k, s, threshold) == "auto" for k, s in zip(kinds, sims)) else "review"
+        with db.conn() as c:
+            cur = c.execute(
+                "INSERT INTO claims(src_text, dst_text, kind, quote, confidence, source,"
+                " src_note, dst_note, match_kind, status) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
-                    t["src"],
-                    t["dst"],
+                    t["subject"],
+                    t["object"],
                     t["predicate"],
+                    t["quote"],
                     t["confidence"],
-                    json.dumps({"source": slug, "quote": t["quote"], "actor": "llm"}),
-                    t["confidence"],
+                    slug,
+                    ids[0],
+                    ids[1],
+                    match_kind,
+                    "confirmed" if verdict == "auto" else "proposed",
                 ),
             )
-    audit("system", "triples_extracted", slug, {"triples": len(triples)})
-    return len(triples)
+            claim_id = cur.lastrowid
+        if verdict == "auto":
+            normalize.promote(claim_id)
+        stored += 1
+    audit("system", "triples_extracted", slug, {"claims": stored})
+    return stored

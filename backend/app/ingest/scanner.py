@@ -83,6 +83,10 @@ def walk_source(root: Path, known: dict[str, tuple] | None = None) -> dict[str, 
     for dirpath, _dirs, files in os.walk(root):
         for name in files:
             p = Path(dirpath) / name
+            # only plain files: a symlink (e.g. to /dev/zero) or FIFO would be read forever
+            # while the ingest lock is held, wedging every job in the system
+            if p.is_symlink() or not p.is_file():
+                continue
             ext = p.suffix.lower()
             if ext not in SUPPORTED:
                 continue

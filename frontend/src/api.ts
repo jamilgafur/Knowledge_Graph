@@ -97,6 +97,27 @@ export const uploadFile = async (file: File) => {
   return res.json() as Promise<{ job_id: string; path: string; folder_id: number }>;
 };
 
+// AI-layer review: claims (LLM-extracted relations), recurring patterns, enrichment.
+export interface Claim {
+  id: number; src_text: string; dst_text: string; kind: string; quote: string; confidence: number;
+  source: string; src_note: number | null; dst_note: number | null;
+  src_slug: string | null; src_title: string | null; dst_slug: string | null; dst_title: string | null;
+  match_kind: string; status: string;
+}
+export interface PatternRow { key: string; label: string; support: number; examples: string[] }
+export interface ExternalConcept {
+  id: number; term: string; source: string; url: string; summary: string;
+  note_id: number | null; note_title: string | null; match_kind: string; status: string;
+}
+export const claimsList = (status = 'proposed') => api.get<Claim[]>(`/claims?status=${status}`);
+export const confirmClaim = (id: number, body: { src?: string; dst?: string } = {}) =>
+  api.post<{ id: number; status: string }>(`/claims/${id}/confirm`, body);
+export const rejectClaim = (id: number) =>
+  api.post<{ id: number; status: string }>(`/claims/${id}/reject`, {});
+export const patternsList = () => api.get<PatternRow[]>('/patterns');
+export const enrichmentList = () => api.get<ExternalConcept[]>('/enrichment');
+export const runEnrichment = () => api.post<{ job_id: string }>('/enrichment', {});
+
 // Swipe review of tag suggestions.
 export interface ReviewCard {
   note: { slug: string; title: string; summary: string; level: 0 | 1; tags: string[]; pending_tags: string[] };

@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from . import adapt, config, db, identity
+from . import patterns as patmod
 from . import tags as tagmod
 from .audit import audit
 from .ingest import chunker, extractors, linker, notes, scanner
@@ -158,7 +159,9 @@ async def evolve(job: Job) -> None:
     counts = linker.rebuild_all()
     job.progress(0.6, "adapting to usage")
     usage = adapt.adapt()  # usage edges from engagement: the graph grows and forgets
-    audit("system", "edges_rebuilt", "", {**counts, **usage, "after": "evolve"})
+    job.progress(0.8, "mining patterns")
+    pat = patmod.refresh()  # recurring claim chains across documents (pure graph mining)
+    audit("system", "edges_rebuilt", "", {**counts, **usage, **pat, "after": "evolve"})
     job.progress(1.0, f"graph evolved: {sum(counts.values())} edges, {usage['usage_edges']} usage")
 
 
@@ -242,7 +245,9 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
                 "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
                 [(uid, json.dumps(v)) for (uid, _, _), v in zip(units, vecs)],
             )
-        _write_sigs()  # these rows pin the index to the current embedding + chunking space
+    # always record the sigs — vec or not, empty file or not: an unwritten chunking_sig
+    # makes rechunk_needed() true forever and the watcher re-submits rechunk every beat
+    _write_sigs()  # these rows pin the index to the current embedding + chunking space
     # 4. note synthesis
     known_titles = [r["title"] for r in db.q("SELECT title FROM notes WHERE stale=0")]
     synth = await notes.synthesize_note(
@@ -278,6 +283,7 @@ async def reembed_all(job: Job) -> None:
     Chunk texts go through the same chunk_embed_text() as ingest, notes as title+summary.
     Only retrievable units (leaf chunks) are embedded — context parents never carry vectors."""
     if not db.vec_enabled():
+        _write_sigs()  # nothing to embed, but the chunking sig must still settle
         return
     chunk_rows = db.q(
         "SELECT c.id, c.text, c.heading_path, f.path FROM chunks c JOIN files f ON f.id=c.file_id"
@@ -389,5 +395,10 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
             await drill.drill_job(payload["slugs"], job)
     elif kind == "organize":
         await organize.apply_job(payload, job)
+    elif kind == "enrich":
+        from . import enrich  # lazy: network fetch, not part of the ingest hot path
+
+        await enrich.enrich()
+        job.progress(1.0, "external concepts enriched")
     else:
         raise ValueError(f"unknown job kind {kind}")

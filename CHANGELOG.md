@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Consolidation no longer destroys data when the model is down: inferred-edge cleanup now
+  happens together with the new writes (a failed judge call kept the old guesses instead of
+  erasing them), link predictions no longer overwrite relations an LLM read from a source
+  (typed triples), and a judge reply with a negative candidate index can no longer link the
+  wrong pair.
+- Settings changes are all validated before anything is applied — a rejected key no longer
+  leaves half-applied values live in memory — and a user's settings file stores only their
+  own overrides instead of freezing a copy of every global/default value (which silently
+  shadowed later global config edits).
+- `chunk_chars` / `chunk_overlap` / `scan_batch_limit` are bounds-checked: a full-overlap
+  setting used to send the chunker into an infinite loop on the next ingest (OOM while
+  holding the ingest lock).
+- A DB without sqlite-vec no longer queues a `rechunk` job every watcher beat forever —
+  the chunking signature is written even when there are no vectors to store.
+- A symlink (e.g. to `/dev/zero`) or FIFO in a source folder no longer hangs the scanner
+  forever while holding the ingest lock — only plain files are ingested.
+- Mid-response Ollama transport failures (read/write errors while a model swaps) are
+  retried with backoff instead of failing the caller on the first one.
+- Adding the same source folder twice returns 400 instead of a raw 500.
 - DOCX tables and inline equations are no longer silently deleted: python-docx's
   `Paragraph.text` drops both (tables aren't paragraphs, OMML math has no `w:t` runs), so
   they never reached the index. Both are now extracted in document order (equations
@@ -52,6 +71,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
 
 ### Added
+- Claims layer + downstream normalization (ported from the "reverse engineer with graphs"
+  talk and GraphRAG's claims idea): LLM-extracted relations land in a separate `claims`
+  layer with their raw terms, quote evidence and provenance, are bridged to canonical notes
+  downstream (exact title/slug match first, embedding similarity second against the
+  calibrated `threshold_claim_match`), and only confirmed claims are projected into the
+  graph as typed edges. Unmatchable claims are kept for review instead of silently dropped;
+  the new **AI layer** page reviews them (confirm with note overrides / reject).
+- Template-first chat (talk ch. 10 + planner/executor split): chat now runs one small
+  planner call that fills parameters of fixed read-only query templates — find a path
+  between two notes, neighborhood, backlinks/connections, claims, recurring patterns,
+  corpus themes, external background, plain passage search — up to 3 steps per question.
+  Free hybrid retrieval remains the fallback; generated queries are structurally impossible.
+- Global questions get global answers (GraphRAG-style community reports): the daily
+  consolidation now builds community summaries at two weight resolutions (coarse themes +
+  fine sub-themes) and the planner routes "what are the main themes"-style questions to
+  them, so corpus-wide questions no longer depend on chunk keyword matches.
+- Enrichment bridge (talk ch. 6): claim terms fetch Wikipedia summaries into a separate
+  `external_concepts` layer (never merged blindly) and are bridged to notes by the same
+  normalizer; chat can pull them via the `external` template, "enrich now" on the AI layer
+  page runs the job on demand (it also runs daily).
+- Reverse-pattern discovery (talk ch. 5): every evolve pass mines relation chains that
+  recur across several documents (`causes then improves`, …) into a `patterns` layer,
+  surfaced on the AI layer page and via the `patterns` template.
 - Ingest runs without a generator (Tier 0): when no chat model is configured, the model is
   down, or it replies with nothing usable, note synthesis degrades to an extractive note built
   from the document's own words (own title + first sentences) instead of failing the file — a

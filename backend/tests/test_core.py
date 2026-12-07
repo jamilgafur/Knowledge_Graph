@@ -911,6 +911,103 @@ if db.vec_enabled():
         )["n"]
         == 0,
     )
+# --- claims layer: bridging decisions, promotion, review ops, pattern mining ---
+from app import normalize, patterns, querylib  # noqa: E402
+
+identity.current_user.set("default")  # the px/py fixtures above live in default's brain
+check("exact match auto-links", normalize.decide("exact", 0.0, 0.8) == "auto")
+check("fuzzy above threshold auto-links", normalize.decide("fuzzy", 0.9, 0.8) == "auto")
+check("fuzzy below threshold goes to review", normalize.decide("fuzzy", 0.5, 0.8) == "review")
+_px = db.one("SELECT id FROM notes WHERE slug='px'")["id"]
+_py = db.one("SELECT id FROM notes WHERE slug='py'")["id"]
+with db.conn() as c:
+    cur = c.execute(
+        "INSERT INTO claims(src_text, dst_text, kind, quote, source, src_note, dst_note, match_kind, status)"
+        " VALUES ('PX','PY','causes','quote text','src-doc', ?, ?, 'exact','confirmed')",
+        (_px, _py),
+    )
+    _cid = cur.lastrowid
+check("promote projects a claim into the graph", normalize.promote(_cid) is True)
+_e = db.one("SELECT * FROM edges WHERE src_note=? AND dst_note=? AND kind='causes'", (_px, _py))
+check(
+    "promoted edge carries LLM provenance",
+    _e is not None and json.loads(_e["evidence"])["actor"] == "llm" and _e["is_inferred"] == 0,
+)
+check("promote is idempotent", normalize.promote(_cid) is True)
+db.run("INSERT INTO claims(src_text, dst_text, kind, source) VALUES ('Ghost','Nowhere','causes','s2')")
+_cid2 = db.one("SELECT id FROM claims WHERE src_text='Ghost'")["id"]
+check("reject keeps provenance but blocks the graph", normalize.reject(_cid2)["status"] == "rejected")
+check("unresolved claim never promotes", normalize.promote(_cid2) is False)
+check("review queue hides rejected claims", all(c["id"] != _cid2 for c in normalize.queue()))
+try:
+    normalize.confirm(_cid2, src="no-such-note")
+    _bad = True
+except ValueError:
+    _bad = False
+check("confirm rejects unknown note", _bad is False)
+db.run("INSERT INTO notes(slug, title) VALUES ('py-2', 'PY Two')")
+normalize.confirm(_cid2, src="px", dst="py-2")
+check(
+    "confirm with overrides bridges and projects",
+    db.one("SELECT status FROM claims WHERE id=?", (_cid2,))["status"] == "confirmed"
+    and db.one("SELECT 1 AS x FROM edges WHERE kind='causes' AND dst_note=(SELECT id FROM notes WHERE slug='py-2')") is not None,
+)
+
+# pattern mining: a chain seen in one doc is a fact, in several a pattern
+_pm = patterns.mine_patterns(
+    [
+        (1, 2, "causes", "d1"),
+        (2, 3, "improves", "d1"),
+        (1, 2, "causes", "d2"),
+        (2, 4, "improves", "d2"),
+        (1, 5, "causes", "d3"),
+        (5, 6, "cites", "d3"),
+    ]
+)
+check("chain recurring across docs is a pattern", _pm[0]["key"] == "causes>improves" and _pm[0]["support"] == 2)
+check("one-doc chain is not a pattern", all(p["key"] != "causes>cites" for p in _pm))
+check("patterns table rewrite works", patterns.refresh()["patterns"] >= 0)
+
+# planner parsing + template param validation
+check(
+    "plan parses steps",
+    querylib.parse_plan('x {"steps": [{"template": "patterns", "params": {}}]} y')
+    == [("patterns", {})],
+)
+check(
+    "plan caps at 3 steps",
+    len(
+        querylib.parse_plan(
+            '{"steps": [{"template":"a","params":{}},{"template":"b","params":{}},'
+            '{"template":"c","params":{}},{"template":"d","params":{}}]}'
+        )
+    )
+    == 3,
+)
+check("plan garbage -> no steps", querylib.parse_plan("not json") == [])
+check("unknown template rejected", querylib.validate("drop_tables", {}) is None)
+check("search without query rejected", querylib.validate("search", {}) is None)
+check("note param must resolve", querylib.validate("backlinks", {"note": "no-such-note"}) is None)
+check(
+    "hops clamp to bounds",
+    querylib.validate("neighborhood", {"note": "px", "hops": 99}) == {"note": "px", "hops": 3},
+)
+check("unknown params dropped", querylib.validate("patterns", {"evil": "rm -rf"}) == {})
+
+# community weight floor + settings bounds (audit fixes)
+check("community weight floor filters edges", detect_communities([(1, 2, 0.1)], 0.5) == {})
+for _label, _bad_settings in (
+    ("tiny chunks", {"chunk_chars": 100}),
+    ("full-overlap chunks", {"chunk_overlap": 5000}),
+    ("zero batch", {"scan_batch_limit": 0}),
+):
+    try:
+        config.patch(_bad_settings)
+        _ok = True
+    except ValueError:
+        _ok = False
+    check(f"settings reject {_label}", _ok is False)
+
 identity.current_user.set("default")
 
 print(f"\n{ok} checks passed")
