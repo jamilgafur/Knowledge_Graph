@@ -135,6 +135,9 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE notes ADD COLUMN level INTEGER DEFAULT 0")
     if "kind" not in cols:
         c.execute("ALTER TABLE notes ADD COLUMN kind TEXT DEFAULT ''")
+    if cols and "validation_status" not in cols:
+        # refinement verdict stamp; '' = not yet validated (app/refine.py)
+        c.execute("ALTER TABLE notes ADD COLUMN validation_status TEXT DEFAULT ''")
     fcols = {r[1] for r in c.execute("PRAGMA table_info(files)").fetchall()}
     ccols = {r[1] for r in c.execute("PRAGMA table_info(chunks)").fetchall()}
     if ccols and "parent_id" not in ccols:

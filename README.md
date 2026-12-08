@@ -14,7 +14,8 @@
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/)
 
 Point `second-brain` at folders of documents. It reads everything — research papers (PDF,
-scans via OCR), notes, office docs, HTML, images with EXIF — and builds a **self-evolving
+scans via OCR), notes, office docs, HTML, images (vision-embedded, so they are found by what
+they show) — and builds a **self-evolving
 knowledge graph**: one linked note per document, connections between documents discovered by
 a vector index (sqlite-vec), a tag system with LLM re-tagging, hybrid full-text + semantic
 search, and a chat that answers *with citations back to file and page*.
@@ -49,16 +50,21 @@ Multiple people can share one instance — each gets a fully independent brain.
 - **Broad extraction** — PDF (per-page, Tesseract OCR fallback for scans), DOCX, HTML,
   Markdown, plain text, images (OCR + EXIF metadata). Tables survive as markdown grids
   (PDF + DOCX) and DOCX equations are no longer dropped.
+- **Vision embeddings** — pictures ride the embedding call as pixels (multimodal
+  `embeddinggemma-2` puts text and images in one 768-dim space), so a text query finds an
+  image by what it shows, not just by its filename or OCR text. Text-only embed models
+  fall back to the OCR text automatically.
 - **Connected notes** — the LLM synthesizes one note per document, then the system wires up
   explicit `[[wikilinks]]` and semantic-similarity edges into a navigable graph.
 - **Self-evolving graph** — the vector index (sqlite-vec) discovers connections between
   documents on its own: near-matching passages across files become edges carrying both quotes
   and page numbers as evidence. Recomputed after every ingest, by a periodic `evolve` job, and
   on demand via `POST /api/graph/evolve`.
-- **Map page** — the corpus as four readable views instead of a hairball: community
-  clusters (LLM summaries), typed relation lists with evidence quotes and a find-path
-  tool, a collapsible document → idea outline, and a small radial ego network per note
-  (click to re-center). Old `/graph` links redirect.
+- **Map page** — an interactive whole-graph canvas (pan/zoom, drag nodes, hover to spotlight
+  a neighborhood, filter by edge kind / degree / search — hand-rolled, zero viz deps) plus
+  four readable views: community clusters (LLM summaries), typed relation lists with
+  evidence quotes and a find-path tool, a collapsible document → idea outline, and a small
+  radial ego network per note (click to re-center). Old `/graph` links redirect.
 - **Multiple knowledge graphs** — register named brains (`/data/brains.toml`), point an LLM
   at each by name (`python -m app.mcp_server --brain harness`), and generate MCP client
   config for all of them with `scripts/mcp_config.py`.
@@ -75,6 +81,11 @@ Multiple people can share one instance — each gets a fully independent brain.
 - **Tag system** — create a tag with a description; a re-tag job asks the LLM to confirm each
   assignment with a rationale and confidence. Every tag is explainable.
 - **Review (swipe) tab** — Tinder-style triage of tag suggestions with undo and full history.
+- **Refinement (validation) phase** — every synthesized note is checked against the source
+  text it came from: unsupported, contradicted or wrong-number statements become issues, the
+  note gets a `validated | questionable | refuted` verdict, and a refined summary (source-
+  supported statements only) is staged until you apply it. Runs right after ingest
+  (`refine_on_ingest`) and backfills via `POST /api/refine`.
 - **Hybrid search** — FTS5 + vector (sqlite-vec) retrieval, reciprocal rank fusion.
 - **Cited chat** — RAG answers with `[n]` citations resolving to note → file path → page.
 - **MCP server** — expose the brain to any Model Context Protocol client (Claude Desktop,
@@ -145,16 +156,17 @@ setups behave exactly as before.
 | Setting | Default | Meaning |
 |---|---|---|
 | `models.chat` | `llama3.1:8b` | Ollama model for synthesis, tagging, chat |
-| `models.embed` | `nomic-embed-text` | Ollama embedding model (768-dim) |
-| `embed_query_prefix` | `search_query: ` | Task prompt prepended to query embeddings (empty for models trained without prompts) |
-| `embed_document_prefix` | `search_document: ` | Task prompt prepended to stored embeddings — changing it (or the model) auto re-embeds the index |
-| `threshold_vector_hit` | `0.55` | Min cosine similarity for a vector search hit — below it a query injects nothing rather than the least-bad chunks (calibrate per corpus) |
+| `models.embed` | `embeddinggemma-2:440m` | Ollama embedding model (768-dim, multimodal: text + images share one space) |
+| `embed_query_prefix` | `task: search result \| query: ` | Task prompt prepended to query embeddings (empty for models trained without prompts) |
+| `embed_document_prefix` | `title: {title} \| text: {text}` | Task prompt for stored embeddings — a plain string is prepended, a `{title}`/`{text}` template fills the slots. Changing it (or the model) auto re-embeds the index |
+| `threshold_vector_hit` | `0.64` | Min cosine similarity for a vector search hit — below it a query injects nothing rather than the least-bad chunks (calibrate per corpus with `make eval`) |
 | `threshold_semantic_edge` | `0.75` | Min cosine similarity for a semantic (note-level) edge |
-| `threshold_xdoc_edge` | `0.65` | Min cosine similarity for a cross-document passage link — passage similarity runs lower than note-level, so this bar is lower |
+| `threshold_xdoc_edge` | `0.72` | Min cosine similarity for a cross-document passage link |
 | `semantic_top_k` | `5` | Similar neighbors considered per note when building edges |
 | `retag_shortlist` | `150` | Max notes the re-tag job asks the LLM about |
 | `scan_interval_sec` | `60` | Watcher rescan interval |
 | `scan_batch_limit` | `50` | Max files ingested per scan pass (rest continues next pass) |
+| `refine_on_ingest` | `true` | Refinement phase: validate each new note against its source text right after ingest |
 | `chat_top_k` | `8` | Passages retrieved per chat answer |
 | `chunk_chars` / `chunk_overlap` | `2000` / `200` | Retrieval chunking |
 
@@ -244,7 +256,8 @@ graph itself, no LLM call. `find_connections` returns every source a note connec
 The REST API under `/api` powers the UI and is the simplest way to script the brain:
 `/projects`, `/users`, `/folders`, `/scan`, `/jobs`, `/files`, `/files/duplicates`, `/files/upload`,
 `/backup`, `/notes`,
-`/notes/drill`, `/graph`, `/graph/evolve`, `/domain`, `/search`, `/tags`, `/review`, `/chat`,
+`/notes/drill`, `/graph`, `/graph/evolve`, `/domain`, `/search`, `/tags`, `/review`, `/refine`,
+`/validations`, `/chat`,
 `/chat/sessions`, `/audit` (JSONL/CSV
 export), `/organize`, `/settings`, `/stats`, `/health`.
 Every endpoint takes an `X-Brain-Project` header selecting the project (default: `default`;
@@ -293,7 +306,8 @@ Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 
   `executemany` batch inserts; the pragma stack is bench-backed (~27% faster hot
   queries than defaults, see `docs/performance.rst` / `scripts/bench_sqlite.py`).
 - **Frontend** — route-level code splitting: 426KB single bundle → 186KB shell plus
-  0.3–7KB page chunks; the old 210KB force-graph library is gone with the hairball it drew.
+  0.3–7KB page chunks; no force-graph library at all — the interactive canvas is a few KB
+  of hand-rolled spring-charge layout (the 210KB library is gone with the hairball it drew).
 - **Container** — multi-stage build and `pip --no-compile` (dead `.pyc` under
   `PYTHONDONTWRITEBYTECODE=1`): image 871MB → 794MB.
 - **Transfer** — GZipMiddleware: a 5KB graph payload ships as ~700B over the wire.

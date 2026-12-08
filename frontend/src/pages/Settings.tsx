@@ -100,6 +100,11 @@ export default function Settings() {
           <input type="number" step="1" min="0" value={s.scan_interval_sec}
             onChange={(e) => setS({ ...s, scan_interval_sec: num(e.target.value) })} />
         </label>
+        <label className="check">
+          <input type="checkbox" checked={s.refine_on_ingest}
+            onChange={(e) => setS({ ...s, refine_on_ingest: e.target.checked })} />
+          validate notes against their sources right after ingest (refinement phase)
+        </label>
         <button className="btn primary" type="submit">save</button>
       </form>
     </div>

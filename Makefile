@@ -15,10 +15,13 @@ down:
 
 models:    ## pull required models into the shared ollama (../ollama)
 	docker exec ollama ollama pull llama3.1:8b
-	docker exec ollama ollama pull nomic-embed-text
+	docker exec ollama ollama pull embeddinggemma-2:440m
 
 scan:      ## trigger a source scan+ingest
 	curl -s -X POST localhost:8000/api/scan -H 'content-type: application/json' -d '{}'
+
+bench-llm: ## benchmark the local ollama models on service-shaped LLM tasks
+	docker run --rm --network home-server-net -v "$$PWD/scripts:/s:ro" $(PYIMAGE) python /s/bench_llm.py
 
 test:      ## unit + smoke gates (no LLM needed)
 	docker run --rm -v "$$PWD/backend:/app" -w /app $(PYIMAGE) sh -c \
@@ -55,4 +58,4 @@ logs:
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?##' Makefile | awk -F':.*?##' '{printf "  make %-10s %s\n", $$1, $$2}'
 
-.PHONY: up down models scan test lint fe-build docs verify e2e logs help
+.PHONY: up down models scan bench-llm test lint fe-build docs verify e2e logs help

@@ -124,6 +124,22 @@ check("down generator -> extractive note, no raise", _s["summary"] == "Alpha is 
 check("down generator keeps the file title", _s["title"] == "Report")
 check("degraded note claims no generator", _s["generated"] is False)
 
+_seen = []
+
+
+async def _recording_chat(*a, **kw):
+    _seen.append(1)
+    return '{"title": "Hallucinated", "summary": "Made up."}'
+
+
+_notes.chat = _recording_chat
+try:
+    _stub = asyncio.run(_notes.synthesize_note(_file_row, "", []))
+finally:
+    _notes.chat = _orig_chat
+check("empty text never reaches the model (no hallucination)", _seen == [])
+check("empty text note is a stub from the filename", _stub["title"] == "Report" and _stub["summary"] == "")
+
 # generator disabled via config -> no model call, extractive note
 from app import config as _cfg  # noqa: E402
 
@@ -721,20 +737,27 @@ del os.environ["BRAIN_MCP_WRITES"]
 from app import pipeline as pl  # noqa: E402
 from app.ollama_client import prefix_texts  # noqa: E402
 
-check("query task prefix applied", prefix_texts(["q"], "query")[0] == "search_query: q")
-check("document task prefix is the default", prefix_texts(["d"])[0] == "search_document: d")
+check("query task prefix applied", prefix_texts(["q"], "query")[0] == "task: search result | query: q")
+check(
+    "document template fills title/text slots",
+    prefix_texts(["d"], titles=["a/b.md Intro"])[0] == "title: a/b.md Intro | text: d",
+)
+check("document template title defaults to none", prefix_texts(["d"])[0] == "title: none | text: d")
 config.patch({"embed_query_prefix": "", "embed_document_prefix": ""})
 check(
     "empty prefixes pass text through",
     prefix_texts(["x"], "query") == ["x"] and prefix_texts(["y"]) == ["y"],
 )
-config.patch({"embed_query_prefix": "search_query: "})
-config.patch({"embed_document_prefix": "search_document: "})
+config.patch({"embed_query_prefix": "search_query: ", "embed_document_prefix": "search_document: "})
+check("plain prefixes still prepend (nomic-style)", prefix_texts(["d"])[0] == "search_document: d")
+config.patch({"embed_query_prefix": "task: search result | query: "})
+config.patch({"embed_document_prefix": "title: {title} | text: {text}"})
 check(
     "chunk embed text carries its location header",
     pl.chunk_embed_text("a/b.md", "Intro", "text") == "a/b.md\nIntro\n\ntext",
 )
 check("chunk embed text is bare without a header", pl.chunk_embed_text("", "", "t") == "t")
+check("chunk embed title is just the header", pl.chunk_embed_title("a/b.md", "Intro") == "a/b.md\nIntro")
 
 # --- table serialization keeps row/column relationships (RAG-Anything multimodal) ---
 from app.ingest.extractors import _table_md  # noqa: E402
@@ -862,7 +885,7 @@ class _FakeJob:
         pass
 
 
-async def _fake_embed(texts, purpose="embed", subject="", kind="doc"):
+async def _fake_embed(texts, purpose="embed", subject="", kind="doc", **kw):
     return [[float(len(t)), 0.0] + [0.0] * 766 for t in texts]
 
 
@@ -950,7 +973,10 @@ normalize.confirm(_cid2, src="px", dst="py-2")
 check(
     "confirm with overrides bridges and projects",
     db.one("SELECT status FROM claims WHERE id=?", (_cid2,))["status"] == "confirmed"
-    and db.one("SELECT 1 AS x FROM edges WHERE kind='causes' AND dst_note=(SELECT id FROM notes WHERE slug='py-2')") is not None,
+    and db.one(
+        "SELECT 1 AS x FROM edges WHERE kind='causes' AND dst_note=(SELECT id FROM notes WHERE slug='py-2')"
+    )
+    is not None,
 )
 
 # pattern mining: a chain seen in one doc is a fact, in several a pattern
@@ -964,15 +990,17 @@ _pm = patterns.mine_patterns(
         (5, 6, "cites", "d3"),
     ]
 )
-check("chain recurring across docs is a pattern", _pm[0]["key"] == "causes>improves" and _pm[0]["support"] == 2)
+check(
+    "chain recurring across docs is a pattern",
+    _pm[0]["key"] == "causes>improves" and _pm[0]["support"] == 2,
+)
 check("one-doc chain is not a pattern", all(p["key"] != "causes>cites" for p in _pm))
 check("patterns table rewrite works", patterns.refresh()["patterns"] >= 0)
 
 # planner parsing + template param validation
 check(
     "plan parses steps",
-    querylib.parse_plan('x {"steps": [{"template": "patterns", "params": {}}]} y')
-    == [("patterns", {})],
+    querylib.parse_plan('x {"steps": [{"template": "patterns", "params": {}}]} y') == [("patterns", {})],
 )
 check(
     "plan caps at 3 steps",
@@ -1007,6 +1035,130 @@ for _label, _bad_settings in (
     except ValueError:
         _ok = False
     check(f"settings reject {_label}", _ok is False)
+
+# --- multimodal embed inputs: base64 pictures ride the text in one /api/embed request ---
+import app.ollama_client as oc  # noqa: E402
+
+_captured: dict = {}
+
+
+async def _fake_post(url, payload):
+    _captured.update(payload)
+    return {"embeddings": [[0.0] * 768 for _ in payload["input"]]}
+
+
+_oc_post = oc._post
+oc._post = _fake_post
+_mv = asyncio.run(oc.embed(["a red circle", ""], titles=["fig.png", "fig.png"], images=["<b64>", "<b64>"]))
+check("embed returns one vector per input", len(_mv) == 2)
+_m_in = _captured["input"]
+check("image input becomes a map entry", isinstance(_m_in[0], dict) and _m_in[0]["image"] == "<b64>")
+check(
+    "image map entry carries its task-prefixed text",
+    _m_in[0]["text"] == "title: fig.png | text: a red circle",
+)
+check("image-only entry omits the text slot", _m_in[1] == {"image": "<b64>"})
+asyncio.run(oc.embed(["plain"]))
+check("text-only input stays a string", _captured["input"] == ["title: none | text: plain"])
+
+_attempts: list = []
+
+
+async def _pick_post(url, payload):
+    _attempts.append(payload["input"])
+    if any(isinstance(b, dict) and "image" in b for b in payload["input"]):
+        raise RuntimeError("501 Not Implemented")  # a text-only model saw a picture
+    return {"embeddings": [[0.0] * 768 for _ in payload["input"]]}
+
+
+oc._post = _pick_post
+_fv = asyncio.run(oc.embed(["with pixels"], titles=["fig.png"], images=["<b64>"]))
+check("picture call retries without the media", len(_fv) == 1)
+check("retried input is text-only", _attempts[-1] == ["title: fig.png | text: with pixels"])
+oc._post = _oc_post
+
+# --- refinement phase: verdict clamping, issue hygiene, validation round trip ---
+from app import refine  # noqa: E402
+
+check("clean note validates", refine._verdict("validated", []) == "validated")
+check(
+    "contradiction demotes a validated verdict",
+    refine._verdict("validated", [{"problem": "contradicted"}]) == "questionable",
+)
+check(
+    "two severe issues refute",
+    refine._verdict("validated", [{"problem": "contradicted"}, {"problem": "wrong-number"}]) == "refuted",
+)
+check(
+    "unsupported issues make it questionable",
+    refine._verdict("validated", [{"problem": "unsupported"}]) == "questionable",
+)
+check(
+    "any real issue makes it questionable",
+    refine._verdict("validated", [{"problem": "vague"}]) == "questionable",
+)
+check(
+    "unknown problems read as unsupported",
+    refine._issues([{"problem": "???"}])[0]["problem"] == "unsupported",
+)
+check("junk issue rows dropped", refine._issues([42, "x"]) == [])
+
+db.run("INSERT INTO files(folder_id, path, sha256, mtime, size, type) VALUES (1, 'v.md', 'vh', 0, 1, 'md')")
+_vfid = db.one("SELECT id FROM files WHERE path='v.md'")["id"]
+db.run("INSERT INTO chunks(file_id, seq, text) VALUES (?, 0, 'The rate is 41.2 BLEU.')", (_vfid,))
+db.run(
+    "INSERT INTO notes(slug, file_id, title, summary, body_md)"
+    " VALUES ('v-note', ?, 'V Note', 'The rate is 41.2 BLEU.', '# V Note')",
+    (_vfid,),
+)
+_vid = db.one("SELECT id FROM notes WHERE slug='v-note'")["id"]
+
+
+async def _fake_validate_chat(prompt, purpose="", **kw):
+    return (
+        'x {"verdict": "validated", "issues": [{"statement": "s", "problem": "unsupported",'
+        ' "evidence": "e"}], "refined_summary": "clean"} y'
+    )
+
+
+_rc = refine.chat
+refine.chat = _fake_validate_chat
+_vr = asyncio.run(refine.validate_note(_vid))
+refine.chat = _rc
+check("validation clamps the model verdict to its issues", _vr["verdict"] == "questionable" and _vr["id"] > 0)
+check(
+    "validation stamps the note",
+    db.one("SELECT validation_status FROM notes WHERE id=?", (_vid,))["validation_status"] == "questionable",
+)
+check(
+    "validation shows in its queue",
+    any(r["slug"] == "v-note" for r in refine.listing("questionable")["rows"]),
+)
+check("note without source text is skipped", "skipped" in asyncio.run(refine.validate_note(_px)))
+
+
+async def _fake_embed_note(note_id, title, summary):
+    pass
+
+
+_ren = refine.embed_note
+refine.embed_note = _fake_embed_note
+_ar = asyncio.run(refine.accept(_vr["id"]))
+refine.embed_note = _ren
+check(
+    "accept applies the refined summary",
+    _ar["ok"] and db.one("SELECT summary FROM notes WHERE id=?", (_vid,))["summary"] == "clean",
+)
+check(
+    "accepted validation is resolved",
+    db.one("SELECT status FROM validations WHERE id=?", (_vr["id"],))["status"] == "applied",
+)
+try:
+    asyncio.run(refine.accept(_vr["id"]))
+    _bad = True
+except ValueError:
+    _bad = False
+check("accept refuses resolved validations", _bad is False)
 
 identity.current_user.set("default")
 

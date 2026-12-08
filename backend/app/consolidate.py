@@ -173,8 +173,7 @@ async def rebuild_communities() -> dict:
     with db.conn() as c:
         c.execute("DELETE FROM communities")
         c.executemany(
-            "INSERT INTO communities(key, label, summary, members_json, size, level)"
-            " VALUES (?,?,?,?,?,?)",
+            "INSERT INTO communities(key, label, summary, members_json, size, level) VALUES (?,?,?,?,?,?)",
             rows,
         )
     return {"communities": len(rows), "summarized": summarized}

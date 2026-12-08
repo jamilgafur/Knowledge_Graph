@@ -13,14 +13,29 @@ from .ingest import linker
 
 # name -> one-line role for the planner + parameter contract it may fill
 TEMPLATES = {
-    "find_path": "shortest chain of connections between two notes (hidden links, why two topics relate). params: src, dst (note title or slug), max_hops (1-6, optional)",
-    "neighborhood": "the subgraph around one note as relation triplets with quotes. params: note (title or slug), hops (1-3, optional)",
+    "find_path": (
+        "shortest chain of connections between two notes (hidden links, why two topics relate)."
+        " params: src, dst (note title or slug), max_hops (1-6, optional)"
+    ),
+    "neighborhood": (
+        "the subgraph around one note as relation triplets with quotes."
+        " params: note (title or slug), hops (1-3, optional)"
+    ),
     "backlinks": "which notes link TO a note. params: note (title or slug)",
     "connections": "every typed relation of a note with its evidence quotes. params: note (title or slug)",
-    "claims": "extracted relation claims matching a predicate or term (proposed ones are not established facts). params: text (substring match, optional), kind (predicate, optional)",
+    "claims": (
+        "extracted relation claims matching a predicate or term (proposed ones are not"
+        " established facts). params: text (substring match, optional), kind (predicate, optional)"
+    ),
     "patterns": "relation chains that recur across several documents (weak signals). no params",
-    "communities": "theme clusters with summaries — corpus-wide overview questions (themes, landscape, overview). params: level (0 coarse, 1 fine, optional)",
-    "external": "background on a term from external sources (Wikipedia summaries stored in the enrichment layer). params: text (term, required)",
+    "communities": (
+        "theme clusters with summaries — corpus-wide overview questions (themes, landscape,"
+        " overview). params: level (0 coarse, 1 fine, optional)"
+    ),
+    "external": (
+        "background on a term from external sources (Wikipedia summaries stored in the"
+        " enrichment layer). params: text (term, required)"
+    ),
     "search": "free text passage search. params: query (required)",
 }
 
@@ -99,15 +114,27 @@ async def run(name: str, params: dict) -> list[dict]:
         res = linker.find_path(src["id"], dst["id"], p.get("max_hops", 4))
         if not res:
             return []
-        chain = " → ".join(
-            f"{s['title']}{' (' + s['via'] + ')' if s['via'] else ''}" for s in res["steps"]
+        chain = " → ".join(f"{s['title']}{' (' + s['via'] + ')' if s['via'] else ''}" for s in res["steps"])
+        return _blocks(
+            [
+                {
+                    "text": f"Path ({res['hops']} hops): {chain}",
+                    "note_slug": p["src"],
+                    "path": src.get("path", ""),
+                }
+            ]
         )
-        return _blocks([{"text": f"Path ({res['hops']} hops): {chain}", "note_slug": p["src"], "path": src.get("path", "")}])
     if name == "neighborhood":
         ref = _note_ref(p["note"])
         nb = linker.neighborhood(ref["id"], p.get("hops", 1))
         return _blocks(
-            [{"text": nb["triplets"] or "(no relations)", "note_slug": p["note"], "path": ref.get("path", "")}]
+            [
+                {
+                    "text": nb["triplets"] or "(no relations)",
+                    "note_slug": p["note"],
+                    "path": ref.get("path", ""),
+                }
+            ]
         )
     if name == "backlinks":
         ref = _note_ref(p["note"])
@@ -126,7 +153,8 @@ async def run(name: str, params: dict) -> list[dict]:
                 quote = ev.get("quote") or (ev.get("a") or {}).get("quote", "")
             rows.append(
                 {
-                    "text": f"{r['title']} — {r['kind']} ({r['weight']})" + (f' — "{str(quote)[:160]}"' if quote else ""),
+                    "text": f"{r['title']} — {r['kind']} ({r['weight']})"
+                    + (f' — "{str(quote)[:160]}"' if quote else ""),
                     "note_slug": r["slug"],
                 }
             )

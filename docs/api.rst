@@ -30,6 +30,9 @@ Knowledge and retrieval
 .. automodule:: app.review
    :members:
 
+.. automodule:: app.refine
+   :members:
+
 MCP server (``app.mcp_server``)
 -------------------------------
 

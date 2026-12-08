@@ -103,6 +103,16 @@ def extractive_note(text: str, title_hint: str = "") -> dict:
     }
 
 
+def head_tail(text: str, max_chars: int = MAX_INPUT_CHARS) -> str:
+    """Long input truncated head+tail: the opening states the claims, the ending holds
+    conclusions — the middle is the first thing to go under 8B context discipline."""
+    return (
+        text
+        if len(text) <= max_chars
+        else text[: max_chars * 2 // 3] + "\n\n[...middle truncated...]\n\n" + text[-max_chars // 3 :]
+    )
+
+
 async def synthesize_note(file_row, text: str, known_titles: list[str]) -> dict:
     """One LLM call turning a file's text into {title, summary, body_md, wikilinks, suggested_tags}.
     Long input is truncated head+tail (MAX_INPUT_CHARS). A non-JSON reply degrades to the file's
@@ -113,16 +123,10 @@ async def synthesize_note(file_row, text: str, known_titles: list[str]) -> dict:
     replies with nothing usable, the note is built extractively from the document's own words
     instead of failing the file — so a brain still indexes and serves on embeddings alone."""
     title_hint = file_row["title"] or Path(file_row["path"]).stem
-    content = (
-        text
-        if len(text) <= MAX_INPUT_CHARS
-        # head 2/3 + tail 1/3: the opening states the claims, the ending holds conclusions
-        else (
-            text[: MAX_INPUT_CHARS * 2 // 3]
-            + "\n\n[...middle truncated...]\n\n"
-            + text[-MAX_INPUT_CHARS // 3 :]
-        )
-    )
+    content = head_tail(text)
+    if not content.strip():
+        # nothing to ground on (e.g. a photo without OCR): a model would only hallucinate
+        return extractive_note(text, title_hint)
     if not config.get()["models"].get("chat"):
         return extractive_note(text, title_hint)  # generator disabled: no model call at all
     try:
@@ -222,7 +226,7 @@ async def embed_note(note_id: int, title: str, summary: str) -> None:
 
     if not vec_enabled():
         return
-    vecs = await embed([f"{title}\n{summary}"], subject=f"note:{note_id}")
+    vecs = await embed([f"{title}\n{summary}"], subject=f"note:{note_id}", titles=[title])
     if len(vecs) != 1:
         raise RuntimeError("note embedding failed (model down?) — left un-indexed for retry")
     with db.conn() as c:

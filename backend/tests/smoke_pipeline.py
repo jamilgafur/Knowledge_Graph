@@ -127,8 +127,8 @@ if vec:
         c.execute("DELETE FROM vec_notes")
     vectors = {
         "cos-a": [1.0] + [0.0] * 767,
-        "cos-b": [0.8, 0.6] + [0.0] * 766,  # cosine(a,b)=0.8 -> above the 0.75 threshold
-        "cos-c": [0.0, 1.0] + [0.0] * 766,  # 0.0 to a, 0.6 to b -> neither reaches threshold
+        "cos-b": [0.85, 0.52678] + [0.0] * 766,  # cosine ~0.85 -> above the 0.75 threshold
+        "cos-c": [0.0, 1.0] + [0.0] * 766,  # 0.0 to a, 0.53 to b -> neither reaches threshold
     }
     for s, v in vectors.items():
         db.run("INSERT INTO notes(slug, title) VALUES (?, ?)", (s, s))
@@ -141,7 +141,7 @@ if vec:
         tuple(sorted((slug_of[e["src_note"]], slug_of[e["dst_note"]])))
         for e in db.q("SELECT src_note, dst_note FROM edges WHERE kind='semantic'")
     }
-    check("semantic edge at cosine 0.8", ("cos-a", "cos-b") in pairs)
+    check("semantic edge at cosine 0.85", ("cos-a", "cos-b") in pairs)
     check("no semantic edge below threshold", not pairs - {("cos-a", "cos-b")})
 
 # --- cross-document connections discovered by the vector index (the evolving graph) ---
@@ -150,9 +150,9 @@ if vec:
 
     xdoc_docs = {
         "xdoc-a": ("xdoc-a.md", 1, "the raman 2D band marks monolayer graphene", [1.0] + [0.0] * 767),
-        # cosine(a,b)=0.70: under the note-level 0.75 bar on purpose —
-        # only threshold_xdoc_edge (0.65) lets a cross-document passage link through
-        "xdoc-b": ("xdoc-b.md", 7, "2D band in raman of monolayer graphene", [0.7, 0.71414] + [0.0] * 766),
+        # cosine(a,b)~0.73: above threshold_xdoc_edge (0.72) but under the note-level 0.75
+        # bar on purpose — only the lower cross-document bar lets this passage link through
+        "xdoc-b": ("xdoc-b.md", 7, "2D band in raman of monolayer graphene", [0.73, 0.6834] + [0.0] * 766),
         "xdoc-c": ("xdoc-c.md", 3, "a recipe for tomato soup with basil", [0.0, 0.0, 1.0] + [0.0] * 765),
     }
     xnote = {}
@@ -249,6 +249,35 @@ check(
     )["n"]
     == 0,
 )
+
+# --- a picture with no OCR text still enters the index as one pixel-carrying unit ---
+import base64  # noqa: E402
+
+(src / "shot.png").write_bytes(
+    base64.b64decode(  # 1x1 px, no text for OCR to find
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+)
+_img_embeds: list = []
+
+
+async def _recording_embed(texts, **kw):
+    _img_embeds.append(kw.get("images"))
+    return [[0.1] * 768 for _ in texts]
+
+
+pl.embed = _recording_embed
+from app.ingest import notes as notes_mod  # noqa: E402
+
+notes_mod.embed = _recording_embed  # note vectors take the same fake
+asyncio.run(dispatch("scan", {"paths": ["shot.png"]}, Job("smoke-img")))
+pl.embed = _real_embed
+notes_mod.embed = _real_embed
+_shot = db.one("SELECT id, status FROM files WHERE path='shot.png'")
+check("textless image indexes, not skipped", _shot["status"] == "indexed")
+_img_chunks = db.q("SELECT id FROM chunks WHERE file_id=?", (_shot["id"],))
+check("textless image gets its synthetic chunk", len(_img_chunks) == 1)
+check("image chunk rides its pixels", any(ims and any(ims) for ims in _img_embeds))
 
 # --- past chats must be listed so the Chat page can return to them ---
 from app.chat import session_list  # noqa: E402
@@ -595,7 +624,7 @@ check("floor drops the unrelated vector", _far_id not in got)
 config.patch({"threshold_vector_hit": 0.1})
 got = asyncio.run(rv._vec("anything", 10))
 check("the floor is what filters (low threshold passes both)", _far_id in got)
-config.patch({"threshold_vector_hit": 0.55})
+config.patch({"threshold_vector_hit": 0.64})
 
 # --- OR-term precision: stopwords and lone ASCII letters must not match junk ---
 db.run(f"INSERT INTO chunks(file_id, seq, text) VALUES (({_readme}), 97, 'the D band of physics')")

@@ -158,8 +158,7 @@ async def extract_and_store(slug: str) -> int:
         kept.append(t)
     candidates = normalize.candidate_index()
     exact_keys = {
-        (t["subject"].lower(), t["predicate"], t["object"].lower())
-        for t in resolve_triples(kept, candidates)
+        (t["subject"].lower(), t["predicate"], t["object"].lower()) for t in resolve_triples(kept, candidates)
     }
     pending = [
         t for t in kept if (t["subject"].lower(), t["predicate"], t["object"].lower()) not in exact_keys
@@ -183,8 +182,15 @@ async def extract_and_store(slug: str) -> int:
         match_kind = "" if "" in kinds else ("fuzzy" if "fuzzy" in kinds else "exact")
         verdict = "review"
         if match_kind:
-            sims = [1.0 if k == "exact" else fuzzy.get(x.strip(), (None, 0.0))[1] for k, x in zip(kinds, (t["subject"], t["object"]))]
-            verdict = "auto" if all(normalize.decide(k, s, threshold) == "auto" for k, s in zip(kinds, sims)) else "review"
+            sims = [
+                1.0 if k == "exact" else fuzzy.get(x.strip(), (None, 0.0))[1]
+                for k, x in zip(kinds, (t["subject"], t["object"]))
+            ]
+            verdict = (
+                "auto"
+                if all(normalize.decide(k, s, threshold) == "auto" for k, s in zip(kinds, sims))
+                else "review"
+            )
         with db.conn() as c:
             cur = c.execute(
                 "INSERT INTO claims(src_text, dst_text, kind, quote, confidence, source,"

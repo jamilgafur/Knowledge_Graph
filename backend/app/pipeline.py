@@ -3,6 +3,7 @@ A scan covers every folder of the current user (or one folder when folder_id is 
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from pathlib import Path
@@ -20,16 +21,57 @@ _INGEST_LOCK = threading.Lock()  # edge rebuilds are delete-all + re-insert; nev
 EMBED_BATCH = 32  # bounded request size: a 500-chunk PDF must not become one huge embed call
 
 
-def _batched(items: list, size: int):
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
+def _batched_units(units: list[tuple], size: int = EMBED_BATCH):
+    """Embed batches over (row_id, text, title, image_b64) units: bounded request size, and a
+    vision unit (base64 picture) rides alone — a batch of full-size pictures blows up the payload."""
+    batch: list[tuple] = []
+    for u in units:
+        if u[3] and batch:
+            yield batch
+            batch = []
+        batch.append(u)
+        if u[3] or len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def chunk_embed_title(path: str, heading_path: str) -> str:
+    """The title slot of a chunk embedding ('File:' header context): where the passage lives."""
+    return "\n".join(x for x in (path, heading_path) if x)
 
 
 def chunk_embed_text(path: str, heading_path: str, text: str) -> str:
     """What a chunk embedding sees: the passage plus where it lives (ragbox 'File:' header
     trick) — location context pulls name/section queries toward the right passages."""
-    head = "\n".join(x for x in (path, heading_path) if x)
+    head = chunk_embed_title(path, heading_path)
     return f"{head}\n\n{text}" if head else text
+
+
+def _file_abs(folder_id: int, rel: str) -> Path | None:
+    """Absolute source path of a file row (read-only roots), or None when it's gone or the
+    path would escape its folder root."""
+    from .organize import safe_source  # single, correct path-escape guard
+
+    roots = {f["id"]: Path(f["root"]) for f in identity.folders_for()}
+    root = roots.get(folder_id)
+    if not root:
+        return None
+    try:
+        p = safe_source(root, rel)
+    except ValueError:
+        return None
+    return p if p.is_file() else None
+
+
+def _image_b64(folder_id: int, rel: str) -> str | None:
+    """Vision input for image files: the pixels, base64 for a multimodal embed model (text-only
+    models see only the OCR text instead). None for non-images and vanished sources."""
+    if Path(rel).suffix.lower() not in extractors.IMAGE_EXTS:
+        return None
+    p = _file_abs(folder_id, rel)
+    return base64.b64encode(p.read_bytes()).decode() if p else None
 
 
 def _sig() -> str:
@@ -187,6 +229,10 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
     # enough to be its own child stays the retrievable unit
     cfg = config.get()
     chunks = chunker.chunk_pages(ext["pages"], cfg["chunk_chars"], cfg["chunk_overlap"])
+    if not chunks and Path(rel).suffix.lower() in extractors.IMAGE_EXTS:
+        # a picture with no OCR text still needs one retrievable unit: its pixels ride this
+        # chunk's embedding below, which is how search finds images by what they show
+        chunks = [{"seq": 0, "heading_path": "", "text": Path(rel).name, "page": 1, "offset_start": 0}]
     with db.conn() as c:
         old_ids = [r["id"] for r in c.execute("SELECT id FROM chunks WHERE file_id=?", (file_id,)).fetchall()]
         if old_ids:
@@ -231,19 +277,29 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
             ]
             units.extend((cid, k[2], k[3]) for cid, k in zip(child_ids, kids))  # insert order
     # 3. embed the retrievable units (bounded batches; a failed embedding must fail the file,
-    # not hide it)
+    # not hide it). Image files ride their pixels along — a multimodal embed model puts the
+    # picture itself in the same vector space as text, so search finds it by what it shows.
     if db.vec_enabled() and units:
         vecs: list = []
-        inputs = [chunk_embed_text(rel, h or "", t) for _, h, t in units]
-        for batch in _batched(inputs, EMBED_BATCH):
-            got = await embed(batch, subject=rel)
+        img = _image_b64(folder["id"], rel)
+        rows = [
+            (uid, chunk_embed_text(rel, h or "", t), chunk_embed_title(rel, h or ""), img)
+            for uid, h, t in units
+        ]
+        for batch in _batched_units(rows):
+            got = await embed(
+                [r[1] for r in batch],
+                subject=rel,
+                titles=[r[2] for r in batch],
+                images=[r[3] for r in batch],
+            )
             if len(got) != len(batch):
                 raise RuntimeError("embedding failed or short (model down?) — left un-indexed for retry")
             vecs.extend(got)
         with db.conn() as c:
             c.executemany(
                 "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
-                [(uid, json.dumps(v)) for (uid, _, _), v in zip(units, vecs)],
+                [(uid, json.dumps(v)) for (uid, *_), v in zip(rows, vecs)],
             )
     # always record the sigs — vec or not, empty file or not: an unwritten chunking_sig
     # makes rechunk_needed() true forever and the watcher re-submits rechunk every beat
@@ -265,7 +321,17 @@ async def ingest_one(folder: dict, rel: str, info: dict) -> None:
     await notes.embed_note(note_id, synth["title"], synth["summary"])
     await tagmod.propose_tags(note_id, synth["suggested_tags"])
     db.run("UPDATE files SET status='indexed', indexed_at=datetime('now') WHERE id=?", (file_id,))
-    # 6. auto-breakdown: a document with substance becomes a parent note + its parts
+    # 6. refinement phase: check the synthesized note against its source and stage a verdict
+    #    (+ refined summary) before the graph trusts it. Advisory: a validation failure is
+    #    audited, never fails the file — the note itself is already good.
+    if cfg.get("refine_on_ingest", True):
+        from . import refine  # lazy: the refinement phase, not part of the extract path
+
+        try:
+            await refine.validate_note(note_id)
+        except Exception as e:
+            audit("system", "refine_error", slug, {"error": str(e)[:300], "auto": True})
+    # 7. auto-breakdown: a document with substance becomes a parent note + its parts
     #    (methods, metrics, related work, ...) instead of one opaque node
     if sum(len(c["text"]) for c in chunks) >= 300:
         from .ingest.drill import drill_one
@@ -286,16 +352,28 @@ async def reembed_all(job: Job) -> None:
         _write_sigs()  # nothing to embed, but the chunking sig must still settle
         return
     chunk_rows = db.q(
-        "SELECT c.id, c.text, c.heading_path, f.path FROM chunks c JOIN files f ON f.id=c.file_id"
+        "SELECT c.id, c.text, c.heading_path, f.path, f.folder_id"
+        " FROM chunks c JOIN files f ON f.id=c.file_id"
         " WHERE c.id NOT IN (SELECT parent_id FROM chunks WHERE parent_id IS NOT NULL)"
     )
     note_rows = db.q("SELECT id, title, summary FROM notes WHERE stale=0")
     work = [
         (
             "vec_chunks",
-            [(r["id"], chunk_embed_text(r["path"], r["heading_path"] or "", r["text"])) for r in chunk_rows],
+            [
+                (
+                    r["id"],
+                    chunk_embed_text(r["path"], r["heading_path"] or "", r["text"]),
+                    chunk_embed_title(r["path"], r["heading_path"] or ""),
+                    _image_b64(r["folder_id"], r["path"]),
+                )
+                for r in chunk_rows
+            ],
         ),
-        ("vec_notes", [(r["id"], f"{r['title']}\n{r['summary'] or ''}") for r in note_rows]),
+        (
+            "vec_notes",
+            [(r["id"], f"{r['title']}\n{r['summary'] or ''}", r["title"], None) for r in note_rows],
+        ),
     ]
     total = sum(len(p) for _, p in work)
     if not total:
@@ -305,10 +383,15 @@ async def reembed_all(job: Job) -> None:
         c.execute("DELETE FROM vec_chunks")
         c.execute("DELETE FROM vec_notes")
     done = 0
-    for table, pairs in work:
-        for batch in _batched(pairs, EMBED_BATCH):
+    for table, rows in work:
+        for batch in _batched_units(rows):
             job.check_cancelled()
-            vecs = await embed([t for _, t in batch], subject="reembed")
+            vecs = await embed(
+                [u[1] for u in batch],
+                subject="reembed",
+                titles=[u[2] for u in batch],
+                images=[u[3] for u in batch],
+            )
             if len(vecs) != len(batch):
                 raise RuntimeError(
                     "embedding failed or short (model down?) — re-embed left empty and retries"
@@ -316,7 +399,7 @@ async def reembed_all(job: Job) -> None:
             with db.conn() as c:
                 c.executemany(
                     f"INSERT INTO {table}(rowid, embedding) VALUES (?, ?)",
-                    [(rid, json.dumps(v)) for (rid, _), v in zip(batch, vecs)],
+                    [(rid, json.dumps(v)) for (rid, *_), v in zip(batch, vecs)],
                 )
             done += len(batch)
             job.progress(done / total, f"re-embedded {done}/{total} vectors")
@@ -398,6 +481,10 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
             await drill.drill_job(payload["slugs"], job)
     elif kind == "organize":
         await organize.apply_job(payload, job)
+    elif kind == "refine":
+        from . import refine  # lazy: the validation phase, not part of the ingest hot path
+
+        await refine.refine_job(job, payload.get("slugs"))
     elif kind == "enrich":
         from . import enrich  # lazy: network fetch, not part of the ingest hot path
 

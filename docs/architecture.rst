@@ -16,11 +16,11 @@ One Docker Compose stack, three moving parts:
    │  LLM host  │ ──────────────► │  app/mcp_server.py           │
    │ (Claude,   │                 └──────┬───────────────────────┘
    │  OpenCode) │                        │ SQLite (WAL) + sqlite-vec
-   └────────────┘                 ┌──────▼───────┐   ┌──────────────┐
-                                  │  /data/…     │   │ ollama       │
-                                  │  brain.db    │   │ llama3.1:8b  │
-                                  │  vault/      │   │ nomic-embed  │
-                                  └──────────────┘   └──────────────┘
+   └────────────┘                 ┌──────▼───────┐   ┌────────────────┐
+                                  │  /data/…     │   │ ollama         │
+                                  │  brain.db    │   │ llama3.1:8b    │
+                                  │  vault/      │   │ embeddinggemma │
+                                  └──────────────┘   └────────────────┘
 
 The brain container is self-contained apart from Ollama (LLM + embeddings). All
 knowledge lives in one SQLite database per project, with vectors in sqlite-vec
@@ -52,7 +52,8 @@ module                responsibility
 ``db``                SQLite access: per-thread connections, migrations, vec load
 ``identity``          projects, source folders, the /data layout
 ``brains``            named-brain registry (brains.toml) for multi-graph setups
-``pipeline``          ingestion: scan -> extract -> chunk -> embed -> summarize -> drill
+``pipeline``          ingestion: scan -> extract -> chunk -> embed -> summarize -> validate
+``refine``            refinement phase: note vs source, verdict + staged refined summary
 ``domain``            deterministic corpus map (documents, facets, connections)
 ``adapt``             usage signals -> self-evolving usage edges (see self-evolution)
 ``retrieval``         hybrid search: FTS + vector, reciprocal-rank fusion
@@ -83,9 +84,12 @@ For every new or changed file:
 4. **embed** — batched embedding calls (failed embeds mark the file, they never
    block the rest).
 5. **note** — one document note per file (LLM title + summary).
-6. **drill** — facet breakdown into parts (``idea``, ``method``, …) for files with
+6. **validate** — refinement phase: the note is checked against its source text and
+   stamped ``validated | questionable | refuted`` with issues; a refined summary is
+   staged for review, never auto-applied.
+7. **drill** — facet breakdown into parts (``idea``, ``method``, …) for files with
    enough substance; parts cross-link each other.
-7. **link** — edges: wikilinks, semantic links, and cross-document links with
+8. **link** — edges: wikilinks, semantic links, and cross-document links with
    quote/page evidence; rebuilt wholesale so no stale edges survive.
 
 Request lifecycle

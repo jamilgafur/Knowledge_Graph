@@ -83,44 +83,98 @@ async def chat(
     return text
 
 
-def prefix_texts(texts: list[str], kind: str = "doc") -> list[str]:
+def _fmt_prefix(template: str, text: str, title: str = "") -> str:
+    """Task prompt for one input: a plain prefix is prepended (nomic-style), a '{title}'/
+    '{text}' template fills its slots (EmbeddingGemma-style 'title: … | text: …')."""
+    if "{text}" in template:
+        return template.replace("{title}", title or "none").replace("{text}", text)
+    return template + text
+
+
+def prefix_texts(texts: list[str], kind: str = "doc", titles: list[str] | None = None) -> list[str]:
     """Task prefixes (nomic-style): queries and stored documents belong to different prompt
-    spaces for embedding models trained with them ('search_query: ' vs 'search_document: ')."""
+    spaces for embedding models trained with them ('search_query: ' vs 'search_document: ').
+    titles feeds the '{title}' slot of template document prefixes."""
     cfg = config.get()
-    prefix = cfg["embed_query_prefix"] if kind == "query" else cfg["embed_document_prefix"]
-    return [prefix + t for t in texts] if prefix else list(texts)
+    template = cfg["embed_query_prefix"] if kind == "query" else cfg["embed_document_prefix"]
+    if not template:
+        return list(texts)
+    return [
+        _fmt_prefix(template, t, titles[i] if titles and i < len(titles) else "") for i, t in enumerate(texts)
+    ]
 
 
 async def embed(
-    texts: list[str], purpose: str = "embed", subject: str = "", kind: str = "doc"
+    texts: list[str],
+    purpose: str = "embed",
+    subject: str = "",
+    kind: str = "doc",
+    titles: list[str] | None = None,
+    images: list[str | None] | None = None,
 ) -> list[list[float]]:
     """Embed texts via ollama /api/embed. Degrades to [] instead of raising when the model is
     down (callers fall back to FTS-only); the failure is logged as an embed_error llm_run.
-    kind="query" for search/tag lookup texts, "doc" (default) for anything stored in an index."""
+    kind="query" for search/tag lookup texts, "doc" (default) for anything stored in an index.
+    images[i] = base64 picture for a multimodal embed model (same 768-d space as text);
+    text-only models can't see it — ingest still gives them the OCR text."""
     cfg = config.get()
     model = cfg["models"]["embed"]
     url = cfg["ollama_url"].rstrip("/") + "/api/embed"
+    bodies = prefix_texts(texts, kind, titles)
+    inputs: list = []
+    n_img = 0
+    for i, body in enumerate(bodies):
+        img = images[i] if images and i < len(images) else None
+        if img:
+            n_img += 1
+            # multimodal input entry: text slot only when there is text; media takes no prefix
+            inputs.append({"text": body, "image": img} if texts[i].strip() else {"image": img})
+        else:
+            inputs.append(body)
     t0 = time.time()
+
+    async def _attempt(payload_inputs: list) -> dict:
+        return await _post(url, {"model": model, "input": payload_inputs})
+
     try:
-        resp = await _post(url, {"model": model, "input": prefix_texts(texts, kind)})
+        resp = await _attempt(inputs)
     except Exception as e:
-        # degrade to FTS-only retrieval etc. instead of failing the whole call site
-        llm_run(
-            model,
-            "embed_error",
-            f"<{len(texts)} texts>",
-            f"ERROR {e}",
-            0,
-            0,
-            int((time.time() - t0) * 1000),
-            subject,
-        )
-        return []
+        if n_img:
+            # a text-only embed model 501s on picture inputs (ollama): drop the media and
+            # retry, so ingest falls back to the OCR text exactly as documented
+            inputs = [b if isinstance(b, str) else str(b.get("text", "")) for b in inputs]
+            try:
+                resp = await _attempt(inputs)
+            except Exception as e2:
+                llm_run(
+                    model,
+                    "embed_error",
+                    f"<{len(texts)} texts>",
+                    f"ERROR {e2}",
+                    0,
+                    0,
+                    int((time.time() - t0) * 1000),
+                    subject,
+                )
+                return []
+        else:
+            # degrade to FTS-only retrieval etc. instead of failing the whole call site
+            llm_run(
+                model,
+                "embed_error",
+                f"<{len(texts)} texts>",
+                f"ERROR {e}",
+                0,
+                0,
+                int((time.time() - t0) * 1000),
+                subject,
+            )
+            return []
     latency = int((time.time() - t0) * 1000)
     llm_run(
         model,
         purpose,
-        f"<{len(texts)} texts, {sum(len(t) for t in texts)} chars>",
+        f"<{len(texts)} texts, {sum(len(t) for t in texts)} chars, {n_img} images>",
         f"<{len(resp.get('embeddings', []))} embeddings>",
         0,
         resp.get("prompt_eval_count", 0),

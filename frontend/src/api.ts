@@ -48,7 +48,7 @@ export interface NoteDetail {
   source: { path: string; page_count: number; sha256: string };
 }
 export interface GraphData {
-  nodes: { id: string; title: string; tags: string[]; degree: number; level: 0 | 1; parent: string | null; date?: string }[];
+  nodes: { id: string; title: string; tags: string[]; degree: number; level: 0 | 1; parent: string | null; date?: string; validation?: string }[];
   links: { source: string; target: string; kind: string; weight: number }[]; // kind: base kinds + dynamic typed predicates
 }
 export interface Community { label: string; summary: string; size: number; members: string[] }
@@ -67,7 +67,10 @@ export interface Citation { n: number; note_slug: string; path: string; page: nu
 export interface ChatResponse { session_id: string; answer: string; citations: Citation[] }
 export interface AuditData { rows: AuditRow[]; total: number }
 export interface AuditRow { id: number; ts: string; actor: string; action: string; subject: string; payload: unknown }
-export interface Settings { models: { chat: string; embed: string }; threshold_vector_hit: number; threshold_semantic_edge: number; retag_shortlist: number; scan_interval_sec: number; scan_batch_limit: number }
+export interface Settings {
+  models: { chat: string; embed: string }; threshold_vector_hit: number; threshold_semantic_edge: number;
+  retag_shortlist: number; scan_interval_sec: number; scan_batch_limit: number; refine_on_ingest: boolean;
+}
 export interface Stats { files: number; notes: number; chunks: number; tags: number; edges: number; llm_runs: number; audit_events: number }
 // Not in the stated contract — assumed list endpoint so pending proposals can be rendered.
 export interface Proposal { note_slug: string; name: string; confidence?: number; rationale?: string }
@@ -117,6 +120,24 @@ export const rejectClaim = (id: number) =>
 export const patternsList = () => api.get<PatternRow[]>('/patterns');
 export const enrichmentList = () => api.get<ExternalConcept[]>('/enrichment');
 export const runEnrichment = () => api.post<{ job_id: string }>('/enrichment', {});
+
+// Refinement phase: each note validated against its source text; a refined summary
+// (source-supported statements only) is staged until the user accepts it.
+export interface ValidationIssue { statement: string; problem: string; evidence: string }
+export interface Validation {
+  id: number; note_id: number; verdict: 'validated' | 'questionable' | 'refuted';
+  issues: ValidationIssue[]; refined_summary: string; model: string;
+  status: 'proposed' | 'applied' | 'rejected'; created_at: string;
+  slug?: string; title?: string; // present on queue rows
+}
+export const validationsList = (verdict = '') =>
+  api.get<{ rows: Validation[] }>(`/validations${verdict ? `?verdict=${verdict}` : ''}`);
+export const noteValidation = (slug: string) => api.get<Validation>(`/notes/${encodeURIComponent(slug)}/validation`);
+export const validateNow = (slug: string) =>
+  api.post<Validation | { skipped: string }>(`/notes/${encodeURIComponent(slug)}/validate`, {});
+export const acceptValidation = (id: number) => api.post<{ ok: boolean; note: string }>(`/validations/${id}/accept`, {});
+export const rejectValidation = (id: number) => api.post<{ ok: boolean }>(`/validations/${id}/reject`, {});
+export const refineNow = () => api.post<{ job_id: string }>('/refine', {});
 
 // Swipe review of tag suggestions.
 export interface ReviewCard {

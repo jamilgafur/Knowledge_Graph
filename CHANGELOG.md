@@ -7,7 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Interactive knowledge-graph visualization (Map → "Graph" tab): a hand-rolled force canvas
+  (no viz dependency) with pan/zoom, draggable nodes, hover-to-spotlight neighborhoods, and
+  hairball-taming controls — edge-kind toggles, a degree floor, title highlight, re-layout —
+  colored by community, badged by validation verdict, click-through to the note or its
+  neighborhood view.
+- Vision embeddings for pictures: the default embed model is now multimodal
+  (`embeddinggemma-2:440m`, one 768-dim space for text and images). Image files ride their
+  pixels into `/api/embed` as `{"text":…, "image":…}` entries at ingest and at every
+  re-embed, so a text query finds an image by what it shows. Text-only embed models keep
+  working (they see the OCR text). Document task prefixes support EmbeddingGemma-style
+  `title: {title} | text: {text}` templates alongside the old plain prefixes.
+- Refinement phase (`app/refine.py`): every synthesized note is validated by the chat model
+  against the source text it came from (unsupported / contradicted / wrong-number / vague
+  issues) and stamped `validated | questionable | refuted`. A refined summary keeping only
+  source-supported statements is staged until the user applies it. Runs after ingest
+  (`refine_on_ingest`, on by default), backfills via `POST /api/refine`, and is reviewed on
+  the AI layer page and each note's detail page (`/notes/{slug}/validation`,
+  `/notes/{slug}/validate`, `/validations`, `/validations/{id}/accept|reject`).
+- The graph payload now carries each note's validation verdict, and `PUT /settings` returns
+  the full public settings subset (`scan_batch_limit` was silently dropped before).
+
 ### Changed
+- All four similarity thresholds recalibrated for the new embedding model with measured
+  values (`make eval`, plus same-topic/cross-topic pair probes on the live corpus):
+  `threshold_vector_hit` 0.55 → 0.64 (off-topic top hits score ≤0.635 cosine vs on-topic
+  ≥0.644 — at 0.55, 7 of 8 unrelated test queries injected chunks), `threshold_xdoc_edge`
+  0.65 → 0.72 (unrelated passage pairs top out at 0.705), `threshold_claim_match` 0.8 → 0.7
+  (real term→note bridges measure ≥0.70; the old bar sent half of them to review), and
+  `threshold_semantic_edge` stays 0.75 (unrelated note pairs top out at 0.719). Retrieval
+  quality under `embeddinggemma-2:440m`: hit@1 0.913, hit@3 0.957, MRR 0.935 over the 23
+  labeled queries (vs hit@1 0.87 / MRR 0.913 on the previous model).
 - All inference is local now: every reference to the remote GPU box is gone (config,
   compose, docs, and the box's openwebui/paper-reader). Chat and embeddings come from the
   box-wide shared GPU ollama (`../ollama`, `http://ollama:11434` over `home-server-net`) —
@@ -77,6 +108,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Swipe accept/reject writes are one transaction — a crash mid-swipe keeps undo possible.
 - Transient Ollama 5xx (model reload) is retried instead of failing the ingest.
 - OCR temp PNGs are deleted after use instead of leaking one file per scanned page.
+- A picture with no OCR text is no longer silently un-indexable: it gets one synthetic
+  pixel-carrying chunk, so its pixels enter the vector index and vision search can find it.
+  It also no longer gets a hallucinated note — with nothing to ground on, synthesis skips
+  the model and writes a filename stub.
+- A text-only embed model no longer fails every image file: Ollama rejects picture inputs
+  for such models (501) and ingest died despite the documented OCR-text fallback — the
+  embed call now retries without the media.
 
 ### Added
 - Claims layer + downstream normalization (ported from the "reverse engineer with graphs"

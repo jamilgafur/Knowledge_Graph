@@ -104,6 +104,13 @@ class DrillBody(BaseModel):
     slugs: list[str]
 
 
+class RefineBody(BaseModel):
+    """POST /refine body: note slugs to validate; omit (or send {}) to validate every
+    file-backed note without a verdict yet."""
+
+    slugs: Optional[list[str]] = None
+
+
 class ReviewBody(BaseModel):
     """POST /review body: one swipe — the suggestion shown, why, and action accept|reject."""
 
@@ -307,6 +314,8 @@ def put_settings(body: dict):
         "threshold_semantic_edge",
         "retag_shortlist",
         "scan_interval_sec",
+        "scan_batch_limit",
+        "refine_on_ingest",
     )
     return {k: cfg[k] for k in keys}
 
@@ -552,8 +561,8 @@ def confirm_claim(cid: int, body: Optional[ClaimConfirmBody] = None):
 
     try:
         return normalize.confirm(cid, body.src if body else None, body.dst if body else None)
-    except KeyError:
-        raise HTTPException(404, "claim not found")
+    except KeyError as e:
+        raise HTTPException(404, "claim not found") from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
@@ -565,8 +574,8 @@ def reject_claim(cid: int):
 
     try:
         return normalize.reject(cid)
-    except KeyError:
-        raise HTTPException(404, "claim not found")
+    except KeyError as e:
+        raise HTTPException(404, "claim not found") from e
 
 
 @api.get("/patterns")
@@ -589,6 +598,73 @@ def list_enrichment(limit: int = Query(50, le=200)):
 def run_enrichment():
     """Queue the enrichment job (fetch external summaries for claim terms, bridge to notes)."""
     return {"job_id": jobmod.submit("enrich", {})}
+
+
+# ---------- refinement (validation of notes against their sources) ----------
+
+
+@api.get("/validations")
+def list_validations(verdict: str = "", limit: int = Query(50, le=200)):
+    """Latest validation per note, newest first; ?verdict=validated|questionable|refuted
+    narrows to one verdict. Each row carries the issues found and the staged refined summary."""
+    from . import refine
+
+    return refine.listing(verdict, limit)
+
+
+@api.post("/refine")
+def run_refine(body: Optional[RefineBody] = None):
+    """Queue the refinement phase: validate the given note slugs (or every file-backed note
+    without a verdict yet) against their source text."""
+    return {"job_id": jobmod.submit("refine", {"slugs": body.slugs if body else None})}
+
+
+@api.get("/notes/{slug}/validation")
+def note_validation(slug: str):
+    """A note's latest refinement verdict, issues and staged refined summary (empty verdict
+    when the note was never validated)."""
+    from . import refine
+
+    return refine.for_note(slug) or {"verdict": "", "issues": [], "refined_summary": "", "status": ""}
+
+
+@api.post("/notes/{slug}/validate")
+async def note_validate_now(slug: str):
+    """Run the validation for one note now (instead of waiting for ingest/refine) and return
+    the stored result. 404 on unknown notes; {skipped: reason} when nothing could be checked."""
+    from . import refine
+
+    n = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (slug,))
+    if not n:
+        raise HTTPException(404, "note not found")
+    try:
+        return await refine.validate_note(n["id"])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@api.post("/validations/{vid}/accept")
+async def accept_validation(vid: int):
+    """Accept a staged refined summary: it replaces the note's summary, the note is
+    re-embedded and the validation marked applied. 400 when missing or already resolved."""
+    from . import refine
+
+    try:
+        return await refine.accept(vid)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@api.post("/validations/{vid}/reject")
+def reject_validation(vid: int):
+    """Dismiss a staged refined summary; the note keeps its current wording. 400 when
+    missing or already resolved."""
+    from . import refine
+
+    try:
+        return refine.reject(vid)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @api.get("/notes/{slug}")
@@ -667,7 +743,7 @@ def graph(tag: Optional[str] = None):
     a resolved date (metadata date > mtime > created_at); ?tag= limits nodes to one tag, and
     links are only the edges whose both endpoints are included."""
     note_sql = (
-        "SELECT n.id, n.slug, n.title, n.level, n.created_at, p.slug AS parent,"
+        "SELECT n.id, n.slug, n.title, n.level, n.created_at, n.validation_status, p.slug AS parent,"
         " f.meta_json, f.mtime"
         " FROM notes n LEFT JOIN notes p ON p.id=n.parent_id LEFT JOIN files f ON f.id=n.file_id"
         " WHERE n.stale=0"
@@ -709,6 +785,7 @@ def graph(tag: Optional[str] = None):
             "level": n["level"] or 0,
             "parent": n["parent"],
             "degree": degrees.get(n["id"], 0),
+            "validation": n["validation_status"] or "",
             "date": doc_date(n["meta_json"], n["mtime"] or 0, n["created_at"] or ""),
         }
         for n in notes

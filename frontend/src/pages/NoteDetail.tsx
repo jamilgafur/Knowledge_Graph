@@ -1,6 +1,9 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { api, drill, NoteDetail as Note, NoteListItem, Tag } from '../api';
+import {
+  acceptValidation, api, drill, NoteDetail as Note, NoteListItem, noteValidation, rejectValidation, Tag,
+  Validation, validateNow,
+} from '../api';
 import TagChip from '../components/TagChip';
 import JobProgress from '../components/JobProgress';
 
@@ -82,11 +85,14 @@ export default function NoteDetail() {
   const [jobId, setJobId] = useState('');
   const [drillJob, setDrillJob] = useState('');
   const [copied, setCopied] = useState(false);
+  const [validation, setValidation] = useState<Validation | null>(null);
+  const [valBusy, setValBusy] = useState(false);
   const [err, setErr] = useState('');
 
   const load = useCallback(() => {
     api.get<Note>(`/notes/${slug}`).then(setNote).catch((e) => setErr(String(e)));
     api.get<Tag[]>('/tags').then(setAllTags).catch(() => {});
+    noteValidation(slug).then(setValidation).catch(() => setValidation(null));
     // wikilinks carry titles; routes need slugs
     api.get<NoteListItem[]>('/notes').then((ns) => {
       const m = new Map<string, string>();
@@ -118,6 +124,21 @@ export default function NoteDetail() {
   const drillNow = async () => {
     const r = await drill([slug]).catch((er) => { setErr(String(er)); return null; });
     if (r) setDrillJob(r.job_id);
+  };
+  const runValidate = async () => {
+    setValBusy(true);
+    const r = await validateNow(slug).catch((e) => { setErr(String(e)); return null; });
+    setValBusy(false);
+    if (r && 'verdict' in r) setValidation(r);
+    else if (r) setErr(`validation skipped: ${r.skipped}`);
+  };
+  const resolveRefinement = async (action: 'accept' | 'reject') => {
+    if (!validation) return;
+    setValBusy(true);
+    const run = action === 'accept' ? acceptValidation(validation.id) : rejectValidation(validation.id);
+    await run.catch((e) => setErr(String(e)));
+    setValBusy(false);
+    load();
   };
   const copyPath = () => {
     if (!note) return;
@@ -195,6 +216,39 @@ export default function NoteDetail() {
             <dt>pages</dt><dd>{note.source.page_count}</dd>
             <dt>sha256</dt><dd className="mono small" title={note.source.sha256}>{note.source.sha256.slice(0, 16)}…</dd>
           </dl>
+        </section>
+        <section className="panel">
+          <div className="bar-row">
+            <h3>Validation</h3>
+            {validation?.verdict && (
+              <span className={`chip ${validation.verdict === 'validated' ? 'chip-ok' : validation.verdict === 'refuted' ? 'chip-bad' : 'chip-warn'}`}>
+                {validation.verdict}
+              </span>
+            )}
+          </div>
+          {!validation?.verdict && <p className="dim small">Not validated against its source yet.</p>}
+          {validation?.issues.map((i, idx) => (
+            <div className="rel" key={idx}>
+              <span className="badge">{i.problem}</span>
+              <span className="small">{i.statement}</span>
+              {i.evidence && <span className="dim small clamp2" title={i.evidence}>“{i.evidence}”</span>}
+            </div>
+          ))}
+          {validation?.status === 'proposed' && validation.refined_summary && (
+            <div className="refine-proposal">
+              <div className="dim small">refined summary (staged — source-supported statements only)</div>
+              <p>{validation.refined_summary}</p>
+              <button className="btn primary" disabled={valBusy} onClick={() => resolveRefinement('accept')}>
+                apply
+              </button>{' '}
+              <button className="btn" disabled={valBusy} onClick={() => resolveRefinement('reject')}>
+                dismiss
+              </button>
+            </div>
+          )}
+          <button className="btn" disabled={valBusy} onClick={runValidate}>
+            {validation?.verdict ? 're-validate' : 'validate now'}
+          </button>
         </section>
         <section className="panel">
           <h3>New tag</h3>

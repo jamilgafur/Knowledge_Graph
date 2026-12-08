@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS notes (
   body_md TEXT DEFAULT '',
   version INTEGER DEFAULT 1,
   stale INTEGER DEFAULT 0,             -- 1 when source vanished (kept for audit)
+  validation_status TEXT DEFAULT '',   -- latest refinement verdict: '' | validated | questionable | refuted
   created_at TEXT DEFAULT (datetime('now'))
 );
 
@@ -163,6 +164,21 @@ CREATE TABLE IF NOT EXISTS review_history (
   undone INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_review_ts ON review_history(ts);
+
+-- refinement phase (app/refine.py): each note checked against the source text it was
+-- synthesized from. The refined_summary is a staged rewrite keeping only source-supported
+-- statements — it lands in the note only when the user accepts it (status -> applied).
+CREATE TABLE IF NOT EXISTS validations (
+  id INTEGER PRIMARY KEY,
+  note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  verdict TEXT NOT NULL,               -- validated | questionable | refuted
+  issues_json TEXT DEFAULT '[]',       -- [{statement, problem, evidence}]
+  refined_summary TEXT DEFAULT '',
+  model TEXT DEFAULT '',
+  status TEXT DEFAULT 'proposed',      -- proposed | applied | rejected (of the refined_summary)
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_validations_note ON validations(note_id);
 
 CREATE TABLE IF NOT EXISTS chat_sessions (id TEXT PRIMARY KEY, created_at TEXT DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS chat_messages (

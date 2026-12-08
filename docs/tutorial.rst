@@ -19,7 +19,7 @@ Step 1 — start the stack
 .. code-block:: bash
 
    make up        # brain — models come from the shared box ollama (../ollama)
-   make models    # pulls llama3.1:8b + nomic-embed-text into ollama
+   make models    # pulls llama3.1:8b + embeddinggemma-2:440m into ollama
 
 Open http://localhost:8000 — the sidebar switches between Graph, Notes, Search,
 Chat, Tags, Files, Audit and Settings. The dropdown at the top of the sidebar

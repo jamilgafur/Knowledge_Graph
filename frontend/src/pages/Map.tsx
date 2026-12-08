@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, Community, consolidateNow, GraphData, Neighborhood, NoteListItem, PathResult, Stats } from '../api';
+import GraphCanvas from '../components/GraphCanvas';
 import JobProgress from '../components/JobProgress';
 
-// The old force-directed whole-graph view was a hairball — this page answers "what is
-// near what and why" with four readable views instead: community map, typed relation
-// lists, the note outline tree, and a small radial ego graph per note.
-const TABS = ['Communities', 'Neighborhood', 'Outline', 'Local graph'] as const;
+// Two families of views: the interactive whole-graph canvas ("Graph" — pan/zoom, drag, filter,
+// the cure for the old hairball), and four readable answer views — community map, typed
+// relation lists, the note outline tree, and a small radial ego graph per note.
+const TABS = ['Graph', 'Communities', 'Neighborhood', 'Outline', 'Local graph'] as const;
 type Tab = (typeof TABS)[number];
 
 // link kinds the system computes (wholesale-rebuilt) — anything else is a typed relation
@@ -16,7 +17,7 @@ const EGO_CAP = 24; // beyond this the ego net is the old hairball again
 const REL_RE = /^- (.+?) —\[(.+?) ([\d.]+)\]→ (.*)$/;
 
 export default function MapPage() {
-  const [tab, setTab] = useState<Tab>('Communities');
+  const [tab, setTab] = useState<Tab>('Graph');
   const [notes, setNotes] = useState<NoteListItem[]>([]);
   const [communities, setCommunities] = useState<Community[]>([]);
   const [graph, setGraph] = useState<GraphData | null>(null);
@@ -104,6 +105,48 @@ export default function MapPage() {
           <div className="stat"><div className="stat-v">{stats.edges}</div><div className="stat-k">relations</div></div>
           <div className="stat"><div className="stat-v">{communities.length}</div><div className="stat-k">communities</div></div>
           <div className="stat"><div className="stat-v">{stats.tags}</div><div className="stat-k">tags</div></div>
+        </div>
+      )}
+
+      {tab === 'Graph' && (
+        <div className="graph-layout">
+          <GraphCanvas graph={graph} communities={communities} selected={sel} onSelect={setSel} />
+          <aside className="panel graph-side">
+            {sel ? (
+              <>
+                <h3>{titleOf(sel)}</h3>
+                {(() => {
+                  const n = graph?.nodes.find((x) => x.id === sel);
+                  return n ? (
+                    <>
+                      <div className="chips">
+                        {n.tags.map((t) => (
+                          <span className="chip" key={t}>{t}</span>
+                        ))}
+                      </div>
+                      <dl className="kv">
+                        <dt>relations</dt>
+                        <dd>{n.degree}</dd>
+                        <dt>type</dt>
+                        <dd>{n.level === 1 ? 'idea' : 'document'}</dd>
+                        {n.date && (<><dt>date</dt><dd>{n.date}</dd></>)}
+                        {n.validation && (<><dt>validation</dt><dd>{n.validation}</dd></>)}
+                      </dl>
+                    </>
+                  ) : null;
+                })()}
+                <div className="stack">
+                  <Link className="btn" to={`/notes/${sel}`}>open note</Link>
+                  <button className="btn" onClick={() => focusNote(sel)}>show neighborhood</button>
+                </div>
+              </>
+            ) : (
+              <p className="dim small">
+                Click a node to inspect it. Drag the background to pan, scroll to zoom, drag
+                nodes apart, hover to spotlight one neighborhood.
+              </p>
+            )}
+          </aside>
         </div>
       )}
 

@@ -20,8 +20,10 @@ def terms_to_enrich(limit: int = ENRICH_MAX) -> list[str]:
     """Distinct claim terms with no external row yet, newest claims first — the terms the
     graph already reasons over are the ones worth grounding."""
     rows = db.q(
-        "SELECT DISTINCT src_text AS t FROM claims WHERE src_text NOT IN (SELECT term FROM external_concepts)"
-        " UNION SELECT DISTINCT dst_text AS t FROM claims WHERE dst_text NOT IN (SELECT term FROM external_concepts)"
+        "SELECT DISTINCT src_text AS t FROM claims"
+        " WHERE src_text NOT IN (SELECT term FROM external_concepts)"
+        " UNION SELECT DISTINCT dst_text AS t FROM claims"
+        " WHERE dst_text NOT IN (SELECT term FROM external_concepts)"
         " LIMIT ?",
         (limit,),
     )
@@ -43,7 +45,10 @@ async def fetch_summary(term: str) -> dict | None:
             extract = (data.get("extract") or "").strip()
             if not extract:
                 return None
-            return {"extract": extract[:1200], "url": (data.get("content_urls") or {}).get("desktop", {}).get("page", "")}
+            return {
+                "extract": extract[:1200],
+                "url": (data.get("content_urls") or {}).get("desktop", {}).get("page", ""),
+            }
     except Exception:
         return None
 
@@ -81,7 +86,8 @@ def listing(limit: int = 100) -> list[dict]:
     return [
         dict(r)
         for r in db.q(
-            "SELECT e.term, e.source, e.url, e.summary, e.match_kind, n.slug AS note_slug, n.title AS note_title"
+            "SELECT e.term, e.source, e.url, e.summary, e.match_kind,"
+            " n.slug AS note_slug, n.title AS note_title"
             " FROM external_concepts e LEFT JOIN notes n ON n.id=e.note_id"
             " ORDER BY e.id DESC LIMIT ?",
             (limit,),

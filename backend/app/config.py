@@ -14,24 +14,35 @@ SOURCE_DIR = Path(os.environ.get("BRAIN_SOURCE_DIR", "/data/source"))
 GLOBAL_CONFIG_PATH = DATA_DIR / "config.toml"
 
 DEFAULTS = {
-    "models": {"chat": "llama3.1:8b", "embed": "nomic-embed-text"},
+    # embeddinggemma-2: one 768-d space for text AND images (vision inputs ride /api/embed as
+    # {"text":…, "image":…} entries). A text-only model (e.g. nomic-embed-text) also works —
+    # pictures then fall back to their OCR text. Changing models re-embeds the whole index
+    # (pipeline.reembed_needed watches embedding_meta.sig).
+    "models": {"chat": "llama3.1:8b", "embed": "embeddinggemma-2:440m"},
     "ollama_url": os.environ.get("OLLAMA_URL", "http://ollama:11434"),
-    # nomic-embed-text task prefixes: retrieval quality drops without them. Empty both for
-    # embedding models trained without task prompts.
-    "embed_query_prefix": "search_query: ",
-    "embed_document_prefix": "search_document: ",
+    # embedding task prefixes: retrieval quality drops without them. A plain string is
+    # prepended (nomic-style 'search_document: '); a '{title}'/'{text}' template fills the
+    # slots EmbeddingGemma-style ('title: … | text: …'). Empty both for models trained
+    # without task prompts.
+    "embed_query_prefix": "task: search result | query: ",
+    "embed_document_prefix": "title: {title} | text: {text}",
     # vector-hit floor (gretta ADR-020): an unrelated query injects nothing, not the
-    # least-bad chunk. Calibrated on our corpus: off-topic top hits score <=0.565 cosine,
-    # on-topic >=0.573. shortcut: max-of-N drifts up as the corpus grows — re-measure then
-    "threshold_vector_hit": 0.55,
+    # least-bad chunk. Calibrated per embed model (make eval --probe, embeddinggemma-2):
+    # off-topic top hits score <=0.635 cosine, on-topic >=0.644 — 0.64 sits in that gap.
+    # shortcut: max-of-N drifts up as the corpus grows — re-measure then
+    "threshold_vector_hit": 0.64,
+    # note-level semantic edges. Measured on same-topic vs cross-topic note pairs
+    # (embeddinggemma-2): true negatives top out at 0.719, so 0.75 admits no measured
+    # false links while keeping the strongest pairs under semantic_top_k
     "threshold_semantic_edge": 0.75,
-    # passage-level similarity runs lower than title/summary similarity for the same
-    # relatedness, so cross-document links get their own (lower) bar
-    "threshold_xdoc_edge": 0.65,
+    # cross-document passage links: passage pairs of unrelated documents top out at
+    # 0.705 (embeddinggemma-2), so their own bar sits just above at 0.72
+    "threshold_xdoc_edge": 0.72,
     # claim-term -> canonical note bridging (app/normalize.py): at/above auto-links a claim,
-    # below it stays in the review queue. shortcut: calibrated on term-vs-title+summary
-    # embeddings of one corpus — re-measure if the embedding model changes
-    "threshold_claim_match": 0.8,
+    # below it stays in the review queue. Measured (query-prefix term vs note vectors):
+    # real bridges run >=0.70, junk terms top out near 0.63; 0.70 keeps junk out and
+    # auto-links every measured bridge, leaving only marginal terms for the review queue
+    "threshold_claim_match": 0.7,
     "semantic_top_k": 5,
     "retag_shortlist": 150,
     "scan_interval_sec": 60,
@@ -44,6 +55,9 @@ DEFAULTS = {
     "chat_top_k": 8,
     # frame budget: max files ingested per scan pass; remainder retried on the next scan
     "scan_batch_limit": 50,
+    # refinement phase (app/refine.py): validate each synthesized note against its source
+    # text right after ingest (one extra chat call per file); backfill via POST /refine
+    "refine_on_ingest": True,
 }
 
 _lock = threading.Lock()
@@ -148,4 +162,5 @@ def public_settings() -> dict:
         "retag_shortlist": c["retag_shortlist"],
         "scan_interval_sec": c["scan_interval_sec"],
         "scan_batch_limit": c["scan_batch_limit"],
+        "refine_on_ingest": c["refine_on_ingest"],
     }
