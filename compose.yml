@@ -1,6 +1,6 @@
-# Self-contained stack: brain + ollama (chat + embeddings) in one `make up`.
-# To use a remote model server instead (e.g. a GPU box on the tailnet):
-#   export OLLAMA_URL=http://<host>:11434   (before make up)
+# brain + the box-wide shared ollama (../ollama/compose.yaml) in one `make up`.
+# Models are served as http://ollama:11434 over home-server-net — one scheduler
+# shared with the harness, instead of per-stack model servers fighting over VRAM.
 services:
   brain:
     build:
@@ -11,7 +11,7 @@ services:
       BRAIN_DATA_DIR: /data
       BRAIN_SOURCES_ROOT: /sources
       BRAIN_FRONTEND_DIR: /frontend/dist
-      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_URL: http://ollama:11434
     volumes:
       # one parent root, mounted read-only (OS-enforced); folders are subdirs of it
       - ${SOURCES_ROOT:-${SOURCE_DIR:-./papers}}:/sources:ro
@@ -21,9 +21,6 @@ services:
       # authentication (see SECURITY.md) — keep BRAIN_BIND a tailnet IP, not 0.0.0.0.
       - "127.0.0.1:8000:8000"
       - "${BRAIN_BIND:-100.92.15.11:8000}:8000"
-    depends_on:
-      ollama:
-        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       # image has no curl; /api/health answers 200 even when ollama is down
@@ -35,27 +32,11 @@ services:
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
-
-  ollama:
-    image: ollama/ollama:latest
-    container_name: brain-ollama
-    environment:   # modest-VRAM tuning (see README "Efficiency notes")
-      OLLAMA_CONTEXT_LENGTH: "8192"
-      OLLAMA_KV_CACHE_TYPE: q8_0
-      OLLAMA_NUM_PARALLEL: "1"
-    volumes:
-      - ollama_models:/root/.ollama
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 10s
-      timeout: 10s
-      retries: 12
-      start_period: 30s
-    logging:
-      driver: json-file
-      options: {max-size: "10m", max-file: "3"}
+    networks: [default, home-server-net]   # home-server-net reaches the shared ollama
 
 volumes:
   brain_data:
-  ollama_models:
+
+networks:
+  home-server-net:
+    external: true

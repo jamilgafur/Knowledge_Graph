@@ -103,16 +103,17 @@ cd second-brain
 # point at the *parent* of your document folders (or keep the bundled demo in ./papers)
 export SOURCES_ROOT=/path/to/your/documents-root
 
-make up-gpu      # with NVIDIA GPU   (use: make up  for CPU-only)
-make models      # pull LLM + embedding models once (~5 GB)
+make up        # brain — models come from the shared box ollama (../ollama)
+make models      # pull LLM + embedding models into it once (~5 GB)
 ```
 
-The stack is **self-contained**: `make up` starts the brain *and* its own Ollama model server.
-Two optional overrides to set before `make up`:
+The brain shares the **box-wide Ollama** (`../ollama/compose.yaml`, reachable as
+`http://ollama:11434` over `home-server-net`): one model server for the harness
+and the brain, so stacks stop fighting over the 6GB GPU.
+One optional override to set before `make up`:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OLLAMA_URL` | in-stack `http://ollama:11434` | point at a remote model server instead (e.g. a GPU box) |
 | `BRAIN_BIND` | `100.92.15.11:8000` | second bind for phones/laptops — the UI is always also on `127.0.0.1:8000` (keep this a tailnet IP, see SECURITY.md) |
 
 Open **http://localhost:8000**. The first scan starts automatically within a minute
@@ -157,7 +158,7 @@ setups behave exactly as before.
 | `chat_top_k` | `8` | Passages retrieved per chat answer |
 | `chunk_chars` / `chunk_overlap` | `2000` / `200` | Retrieval chunking |
 
-### Ollama tuning (compose.yml)
+### Ollama tuning (../ollama/compose.yaml)
 
 Tuned for a 6GB GPU: `OLLAMA_CONTEXT_LENGTH=8192`, `OLLAMA_KV_CACHE_TYPE=q8_0`,
 `OLLAMA_NUM_PARALLEL=1`. See [Efficiency notes](#efficiency-notes).
@@ -276,15 +277,17 @@ Browse the interactive docs at **http://localhost:8000/docs** (FastAPI OpenAPI).
 - Edges: explicit wikilinks + top-k semantic neighbors + vector-discovered cross-document
   connections (both connecting quotes + pages kept as evidence). Rebuilt after each ingest
   batch and by the periodic `evolve` job — the graph refines itself with no user action.
-- `compose.yml` runs **brain + ollama** as one stack; `make up-gpu` adds the GPU
-  (`compose.gpu.yml`) for the in-stack model server.
+- `compose.yml` runs **brain** against the shared GPU ollama (needs
+  `nvidia-container-toolkit` on the host; all inference is local — `../ollama`
+  is the only model server).
 
 ## Efficiency notes
 
 Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 Ti):
 
-- **GPU offload** — `q8_0` KV cache + explicit 8192 context + single parallel slot put ~70% of
-  the 8B model on the GPU (~18 tok/s vs ~7 before). The remaining CPU share is the VRAM wall.
+- **GPU offload** — `q8_0` KV cache + explicit 8192 context + single parallel slot, on one
+  shared scheduler (`../ollama`): the 8B model runs fully on the GPU at ~30 tok/s.
+  Per-stack model servers used to fight over the 6GB VRAM and drop to ~5 tok/s.
 - **Boot warmup** — both models load into VRAM at container start; no cold first request.
 - **SQLite** — WAL + `synchronous=NORMAL` + 256MB mmap + `temp_store=MEMORY` +
   `executemany` batch inserts; the pragma stack is bench-backed (~27% faster hot
@@ -304,13 +307,13 @@ Tuned for resource-constrained inference (measured on 6-core CPU + 6GB GTX 1660 
 | Symptom | Fix |
 |---|---|
 | Permission error on `/data` after upgrading | Volume predates the non-root container: `docker compose run --rm --user root brain chown -R 1001:1001 /data` |
-| `ollama` health check fails | `docker compose logs ollama`; ensure models pulled (`make models`) |
+| `ollama` health check fails | `docker logs ollama` (the shared server, `../ollama`); ensure models pulled (`make models`) |
 | First request is slow | Boot warmup loads models for ~30s after container start; wait or `curl /api/health` — its `ready` field says whether the configured models are pulled yet |
 | Scan reports `error` on a file | Check `docker logs brain-app` for the extractor error; the file auto-retries on the next scan |
-| GPU not used | You're on the CPU compose file — use `make up-gpu`; verify `nvidia-container-toolkit` is installed |
+| GPU not used | the shared `ollama` container owns the GPU — check `docker exec ollama ollama ps` (PROCESSOR column) and `nvidia-smi` on the host; after a driver upgrade the box needs a reboot before GPU containers start |
 | Tag re-tag job is slow | It asks the LLM about up to `retag_shortlist` notes; lower it, or narrow the tag description |
 | Port already in use | Edit the published port in `compose.yml` (`8000:8000`) |
-| Rebuild after code changes | `make up-gpu` (rebuilds both stages) — your `/data` volume (brain, vault) is preserved |
+| Rebuild after code changes | `make up` (rebuilds both stages) — your `/data` volume (brain, vault) is preserved |
 
 ## Development
 

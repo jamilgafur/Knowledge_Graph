@@ -49,8 +49,9 @@ Please keep pull requests in that spirit.
 
 ### Performance invariants (measured on a 6-core CPU + 6GB GPU — don't regress)
 
-- Ollama env: `OLLAMA_CONTEXT_LENGTH=8192`, `OLLAMA_KV_CACHE_TYPE=q8_0`,
-  `OLLAMA_NUM_PARALLEL=1` (≈70% GPU split, ~18 tok/s).
+- Ollama env (shared `../ollama/compose.yaml`): `OLLAMA_CONTEXT_LENGTH=8192`,
+  `OLLAMA_KV_CACHE_TYPE=q8_0`,
+  `OLLAMA_NUM_PARALLEL=1` (8B model fully on GPU, ~30 tok/s).
 - SQLite: WAL + `synchronous=NORMAL` + 256MB mmap on every connection; `executemany`
   for batch inserts.
 - JSON responses go through GZipMiddleware; OCR uses tesseract `--psm 6`.
@@ -64,7 +65,7 @@ You only need Docker — all checks run in containers (no Python/Node on the hos
 ```bash
 git clone https://github.com/jgafur/second-brain.git
 cd second-brain
-make up-gpu      # or: make up (CPU-only)
+make up        # brain — models come from the shared box ollama (../ollama)
 ```
 
 ### Running the same checks CI runs
@@ -84,7 +85,7 @@ means green in the pipeline.
 ## Development loop
 
 ```bash
-make up-gpu                 # rebuild + start (your /data volume is preserved)
+make up                     # rebuild + start (your /data volume is preserved)
 docker logs -f brain-app    # watch
 ```
 

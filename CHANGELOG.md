@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- All inference is local now: every reference to the remote GPU box is gone (config,
+  compose, docs, and the box's openwebui/paper-reader). Chat and embeddings come from the
+  box-wide shared GPU ollama (`../ollama`, `http://ollama:11434` over `home-server-net`) —
+  one scheduler instead of per-stack model servers fighting over the 6GB VRAM. The 8B
+  model now runs fully on the GPU at ~30 tok/s (was 0.1–5 tok/s under contention), and the
+  `make up-gpu` / `compose.gpu.yml` split is gone.
+
 ### Fixed
 - Consolidation no longer destroys data when the model is down: inferred-edge cleanup now
   happens together with the new writes (a failed judge call kept the old guesses instead of

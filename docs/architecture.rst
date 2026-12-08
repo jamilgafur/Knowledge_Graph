@@ -36,7 +36,7 @@ Repository layout
    frontend/src/        React SPA (pages/, components/, api.ts)
    docs/                this site (Sphinx: tutorial, architecture, self-evolution, API)
    scripts/             operator tools: verify_e2e.sh, mcp_config.py, bench_sqlite.py
-   compose.yml          the stack (brain + ollama); compose.gpu.yml adds GPU offload
+   compose.yml          the brain (models from the shared GPU ollama, ../ollama)
    papers/              demo corpus for quick starts
    .github/workflows/   CI (tests, lint, docs, image) + release automation
 

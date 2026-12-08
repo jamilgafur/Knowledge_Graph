@@ -18,7 +18,7 @@ Step 1 — start the stack
 
 .. code-block:: bash
 
-   make up        # CPU-only stack (add compose.gpu.yml via make up-gpu for GPU)
+   make up        # brain — models come from the shared box ollama (../ollama)
    make models    # pulls llama3.1:8b + nomic-embed-text into ollama
 
 Open http://localhost:8000 — the sidebar switches between Graph, Notes, Search,

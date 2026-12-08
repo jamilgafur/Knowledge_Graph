@@ -1,5 +1,4 @@
 COMPOSE := docker compose -f compose.yml
-COMPOSE_GPU := $(COMPOSE) -f compose.gpu.yml
 PYIMAGE := python:3.12-slim
 FEIMAGE := node:22-alpine
 # compose names volumes <project>_brain_data with project = the directory name
@@ -8,18 +7,15 @@ DATAVOL := $(notdir $(CURDIR))_brain_data
 # folder registry to a scratch path (identity.ensure sees no /sources mount)
 SRCROOT := $(or $(SOURCES_ROOT),$(SOURCE_DIR),./papers)
 
-up:        ## cpu-only start (rebuilds)
+up:        ## start the brain (rebuilds) — models come from the shared GPU ollama
 	$(COMPOSE) up -d --build
 
-up-gpu:    ## start with GPU ollama (rebuilds)
-	$(COMPOSE_GPU) up -d --build
-
 down:
-	$(COMPOSE_GPU) down
+	$(COMPOSE) down
 
-models:    ## pull required models into ollama
-	$(COMPOSE) exec ollama ollama pull llama3.1:8b
-	$(COMPOSE) exec ollama ollama pull nomic-embed-text
+models:    ## pull required models into the shared ollama (../ollama)
+	docker exec ollama ollama pull llama3.1:8b
+	docker exec ollama ollama pull nomic-embed-text
 
 scan:      ## trigger a source scan+ingest
 	curl -s -X POST localhost:8000/api/scan -H 'content-type: application/json' -d '{}'
@@ -30,7 +26,7 @@ test:      ## unit + smoke gates (no LLM needed)
 	   && python tests/test_core.py && python tests/smoke_pipeline.py"
 
 eval:      ## retrieval quality + floor calibration against the live volume (needs ollama)
-	docker run --rm --network host -v "$$PWD/backend:/app" -v $(DATAVOL):/data -v $(SRCROOT):/sources:ro -w /app $(PYIMAGE) sh -c \
+	docker run --rm --network home-server-net -v "$$PWD/backend:/app" -v $(DATAVOL):/data -v $(SRCROOT):/sources:ro -w /app $(PYIMAGE) sh -c \
 	  "pip install -q httpx pydantic pymupdf pillow python-docx trafilatura sqlite-vec >/dev/null 2>&1 \
 	   && python tests/eval_retrieval.py --check-labels && python tests/eval_retrieval.py --probe"
 
@@ -54,9 +50,9 @@ e2e:       ## live gates against a running stack
 	./scripts/verify_e2e.sh
 
 logs:
-	$(COMPOSE_GPU) logs -f --tail=100
+	$(COMPOSE) logs -f --tail=100
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?##' Makefile | awk -F':.*?##' '{printf "  make %-10s %s\n", $$1, $$2}'
 
-.PHONY: up up-gpu down models scan test lint fe-build docs verify e2e logs help
+.PHONY: up down models scan test lint fe-build docs verify e2e logs help
