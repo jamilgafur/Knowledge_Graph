@@ -221,17 +221,17 @@ async def predict_links() -> dict:
             rel = normalize_predicate(v.get("relation") or "")
             if not rel:
                 continue  # judged noise
-            # never clobber a relation read from a source (typed triples) with a guess
-            if c.execute(
-                "SELECT 1 FROM edges WHERE src_note=? AND dst_note=? AND kind=? AND is_inferred=0",
-                (a, b, rel),
-            ).fetchone():
-                continue
             conf = round(0.5 + 0.3 * (score / max_score), 3)
+            # upsert that only overwrites its own guesses: a relation read from a source
+            # (typed triple) wins over a guess even when a scan promotes one mid-run
             c.execute(
-                "INSERT OR REPLACE INTO edges"
+                "INSERT INTO edges"
                 "(src_note, dst_note, kind, weight, evidence, confidence, is_inferred)"
-                " VALUES (?,?,?,?,?,?,1)",
+                " VALUES (?,?,?,?,?,?,1)"
+                " ON CONFLICT(src_note, dst_note, kind) DO UPDATE SET"
+                "  weight=excluded.weight, evidence=excluded.evidence,"
+                "  confidence=excluded.confidence, is_inferred=1"
+                " WHERE edges.is_inferred=1",
                 (
                     a,
                     b,

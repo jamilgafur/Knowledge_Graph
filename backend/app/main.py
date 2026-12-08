@@ -104,6 +104,18 @@ HEAL_INTERVAL_SEC = 600  # how often the watcher chases errored/un-indexed files
 CONSOLIDATE_INTERVAL_SEC = 86400  # the slow loop: community summaries + link prediction (LLM-heavy)
 
 
+def _errored_recently(kind: str, slug: str) -> bool:
+    """True when this user's last job of this kind failed within the hour (auto-heal backs
+    off instead of re-queueing a known-broken job every beat)."""
+    return bool(
+        db.gone(
+            "SELECT id FROM jobs WHERE kind=? AND user_slug=? AND status='error'"
+            " AND finished_at > datetime('now', '-1 hour')",
+            (kind, slug),
+        )
+    )
+
+
 def _watcher() -> None:
     """Interval rescan per user (per-user interval honored via _last_scan), plus a
     periodic evolve pass so the graph refines itself with no user action.
@@ -157,10 +169,12 @@ def _watcher() -> None:
                         _last_consolidate[slug] = now
                 # self-healing: the embedding model/prefix changed -> one re-embed pass;
                 # child granularity changed -> one rechunk pass (it re-embeds itself).
-                # submit dedupes to the running one
-                if rechunk_needed():
+                # submit dedupes to the running one; a kind whose last run just errored is
+                # left alone (resubmitting every beat cannot fix a broken config and churns
+                # the queue) — it retries after the hour, or on any manual run
+                if rechunk_needed() and not _errored_recently("rechunk", slug):
                     jobmod.submit("rechunk", {})
-                elif reembed_needed():
+                elif reembed_needed() and not _errored_recently("reembed", slug):
                     jobmod.submit("reembed", {})
             finally:
                 identity.current_user.reset(token)

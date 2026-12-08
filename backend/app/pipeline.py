@@ -380,8 +380,11 @@ async def dispatch(kind: str, payload: dict, job: Job) -> None:
     elif kind == "consolidate":
         from . import consolidate  # lazy: the daily job, not part of the ingest hot path
 
-        with _INGEST_LOCK:  # writes inferred edges, rebuilds the community layer
-            await consolidate.run(job)
+        # deliberately NO ingest lock: its writes are single atomic transactions (the
+        # inferred-edge swap, the community rewrite) and share no rows with a scan —
+        # holding the lock across the daily LLM calls starved every scan/reindex behind
+        # a slow model (observed: 40 min of lock hold)
+        await consolidate.run(job)
     elif kind == "reembed":
         with _INGEST_LOCK:  # rewrites the vec tables ingest writes
             await reembed_all(job)
