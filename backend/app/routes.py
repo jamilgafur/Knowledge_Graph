@@ -727,7 +727,7 @@ def note_path(slug: str, to: str = Query(...), max_hops: int = Query(4, le=6)):
 @api.get("/notes/{slug}/neighborhood")
 def note_neighborhood(slug: str, hops: int = Query(1, le=3), kinds: Optional[str] = None):
     """Subgraph around a note up to N hops as Markdown triplets + node list. kinds is a
-    comma-separated edge-kind filter (wikilink, semantic, xdoc, usage, a typed predicate)."""
+    comma-separated edge-kind filter (link, similar, related, used-together, a typed predicate)."""
     from .ingest.linker import neighborhood
 
     n = db.one("SELECT id FROM notes WHERE slug=? AND stale=0", (slug,))

@@ -125,11 +125,17 @@ def adapt(window_days: int = WINDOW_DAYS, half_life_days: int = HALF_LIFE_DAYS) 
             reverse=True,
         )[:MAX_EDGES]
 
-        c.execute("DELETE FROM edges WHERE kind='usage'")
+        c.execute("DELETE FROM edges WHERE kind='used-together'")
         for (a, b), p in keep:
             c.execute(
                 "INSERT INTO edges(src_note, dst_note, kind, weight, evidence) VALUES (?,?,?,?,?)",
-                (a, b, "usage", round(p["score"] / (p["score"] + 2.0), 4), json.dumps(p, default=list)),
+                (
+                    a,
+                    b,
+                    "used-together",
+                    round(p["score"] / (p["score"] + 2.0), 4),
+                    json.dumps(p, default=list),
+                ),
             )
 
     return {

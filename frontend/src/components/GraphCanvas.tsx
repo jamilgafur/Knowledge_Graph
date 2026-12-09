@@ -8,7 +8,7 @@ import { Community, GraphData } from '../api';
 // shortcut: O(n²) repulsion is comfortable to ~1000 drawn nodes; add a quadtree (or the
 // planned server-side LOD) if a corpus outgrows the filters.
 
-const BASE_KINDS = new Set(['wikilink', 'semantic', 'xdoc', 'usage']);
+const BASE_KINDS = new Set(['link', 'similar', 'related', 'used-together', 'guessed']);
 const REPULSE = 2400; // pair push (scaled by 1/d², only within REPEL_R)
 const REPEL_R = 280; // beyond this pairs don't repel — keeps the tick cost near-linear
 const SPRING = 95; // preferred link length

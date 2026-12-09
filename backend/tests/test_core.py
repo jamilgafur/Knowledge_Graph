@@ -329,7 +329,7 @@ from app.ingest.linker import backlinks
 db.run("INSERT INTO notes(slug, title) VALUES ('bl-a', 'A')")
 db.run("INSERT INTO notes(slug, title) VALUES ('bl-b', 'B')")
 bl_ids = {r["slug"]: r["id"] for r in db.q("SELECT id, slug FROM notes WHERE slug LIKE 'bl-%'")}
-for kind in ("wikilink", "semantic"):
+for kind in ("link", "similar"):
     db.run(
         "INSERT INTO edges(src_note, dst_note, kind) VALUES (?, ?, ?)",
         (bl_ids["bl-a"], bl_ids["bl-b"], kind),
@@ -337,7 +337,7 @@ for kind in ("wikilink", "semantic"):
 one_row = [r for r in backlinks(bl_ids["bl-b"]) if r["slug"] == "bl-a"]
 check(
     "backlinks dedupe across kinds",
-    len(one_row) == 1 and "wikilink" in one_row[0]["kind"] and "semantic" in one_row[0]["kind"],
+    len(one_row) == 1 and "link" in one_row[0]["kind"] and "similar" in one_row[0]["kind"],
 )
 
 # --- review swipe undo must restore the exact prior tag state ---
@@ -573,9 +573,10 @@ with db.conn() as c:
         INSERT INTO edges(src_note, dst_note, kind) VALUES (1, 2, 'semantic');
     """)
 db._init_current()
-_mig = db.one("SELECT confidence, is_inferred, created_at FROM edges WHERE kind='semantic'")
+_mig = db.one("SELECT confidence, is_inferred, created_at FROM edges WHERE kind='similar'")
 check("migrated edge gets defaults", _mig["confidence"] == 1.0 and _mig["is_inferred"] == 0)
 check("migrated created_at backfilled", bool(_mig["created_at"]))
+check("migrated edge kind renamed", db.one("SELECT COUNT(*) AS n FROM edges WHERE kind='semantic'")["n"] == 0)
 identity.current_user.set("default")
 
 # --- typed relation triples: predicates normalize + parse + resolve ---
@@ -639,7 +640,7 @@ for _s, _t in (("px", "PX"), ("py", "PY"), ("pz", "PZ")):
 _pids = {r["slug"]: r["id"] for r in db.q("SELECT id, slug FROM notes WHERE slug LIKE 'p_'")}
 db.run(
     "INSERT INTO edges(src_note, dst_note, kind, weight) VALUES (?,?,?,1.0)",
-    (_pids["px"], _pids["py"], "wikilink"),
+    (_pids["px"], _pids["py"], "link"),
 )
 db.run(
     "INSERT INTO edges(src_note, dst_note, kind, weight) VALUES (?,?,?,1.0)",
@@ -658,7 +659,7 @@ check(
 check("path step names its relation", _fp["steps"][2]["via"] == "causes")
 check("path yields no internal ids", all("id" not in s for s in _fp["steps"]))
 _nb = neighborhood(_pids["py"], hops=1, kinds=["causes"])
-check("neighborhood filters relations", "causes" in _nb["triplets"] and "wikilink" not in _nb["triplets"])
+check("neighborhood filters relations", "causes" in _nb["triplets"] and "[link " not in _nb["triplets"])
 check("neighborhood formats triplets", "PY —[causes 1.00]→ PZ" in _nb["triplets"])
 check("neighborhood node list has hops", {n["slug"] for n in _nb["nodes"]} == {"px", "py", "pz"})
 

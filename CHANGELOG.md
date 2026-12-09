@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the full public settings subset (`scan_batch_limit` was silently dropped before).
 
 ### Changed
+- Edge kinds renamed to plain words everywhere they surface (stored `edges.kind` values,
+  API/MCP output, graph UI): `wikilink` → `link`, `semantic` → `similar`, `xdoc` → `related`,
+  `usage` → `used-together`, `inferred` → `guessed`. A boot-time migration renames rows in
+  existing databases; config keys (`threshold_xdoc_edge`, `threshold_semantic_edge`,
+  `semantic_top_k`) are unchanged, so `config.toml` keeps working.
 - All four similarity thresholds recalibrated for the new embedding model with measured
   values (`make eval`, plus same-topic/cross-topic pair probes on the live corpus):
   `threshold_vector_hit` 0.55 → 0.64 (off-topic top hits score ≤0.635 cosine vs on-topic

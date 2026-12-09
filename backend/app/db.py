@@ -12,6 +12,14 @@ from pathlib import Path
 from . import identity
 
 _schema = Path(__file__).with_name("schema.sql").read_text()
+
+KIND_RENAMES = {  # edge kinds renamed for readability; applied to stored rows in _migrate
+    "wikilink": "link",
+    "semantic": "similar",
+    "xdoc": "related",
+    "usage": "used-together",
+    "inferred": "guessed",
+}
 _paths: dict[str, Path] = {}
 _vec_available: dict[str, bool] = {}
 _vec_lock = threading.Lock()
@@ -162,6 +170,10 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE edges ADD COLUMN is_inferred INTEGER DEFAULT 0")
         c.execute("ALTER TABLE edges ADD COLUMN created_at TEXT")
         c.execute("UPDATE edges SET created_at=datetime('now') WHERE created_at IS NULL")
+    for old, new in KIND_RENAMES.items():
+        # edge kinds renamed for readability; OR IGNORE: a user predicate already minted
+        # under the new name wins and the stale row heals on the next edge rebuild
+        c.execute("UPDATE OR IGNORE edges SET kind=? WHERE kind=?", (new, old))
     if "folder_id" in fcols and "files_old" in tables:
         # rebuild interrupted after the row copy (or before it): finish the copy for
         # any ids still missing, then drop. Leaving rows stranded here is how a real

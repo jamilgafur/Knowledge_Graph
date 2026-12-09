@@ -70,7 +70,7 @@ module                responsibility
 ``ingest/chunker``    passage segmentation for embeddings
 ``ingest/notes``      document-note synthesis (LLM title/summary)
 ``ingest/drill``      facet breakdown of a document into labelled parts
-``ingest/linker``     edge building: wikilinks, semantics, cross-document
+``ingest/linker``     edge building: links, similar notes, cross-document
 ===================== ==================================================================
 
 Ingestion pipeline
@@ -89,7 +89,7 @@ For every new or changed file:
    staged for review, never auto-applied.
 7. **drill** — facet breakdown into parts (``idea``, ``method``, …) for files with
    enough substance; parts cross-link each other.
-8. **link** — edges: wikilinks, semantic links, and cross-document links with
+8. **link** — edges: explicit links, similar-note links, and cross-document links with
    quote/page evidence; rebuilt wholesale so no stale edges survive.
 
 Request lifecycle

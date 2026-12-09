@@ -55,7 +55,7 @@ Multiple people can share one instance — each gets a fully independent brain.
   image by what it shows, not just by its filename or OCR text. Text-only embed models
   fall back to the OCR text automatically.
 - **Connected notes** — the LLM synthesizes one note per document, then the system wires up
-  explicit `[[wikilinks]]` and semantic-similarity edges into a navigable graph.
+  explicit `[[...]]` links and similarity edges into a navigable graph.
 - **Self-evolving graph** — the vector index (sqlite-vec) discovers connections between
   documents on its own: near-matching passages across files become edges carrying both quotes
   and page numbers as evidence. Recomputed after every ingest, by a periodic `evolve` job, and
@@ -287,7 +287,7 @@ Browse the interactive docs at **http://localhost:8000/docs** (FastAPI OpenAPI).
 - Project scope is the SQLite connection: queries run against the active project's DB, so a
   forgotten filter can never leak across projects.
 - One note per source file (`level 0`); drilled "idea" notes (`level 1`) under it.
-- Edges: explicit wikilinks + top-k semantic neighbors + vector-discovered cross-document
+- Edges: explicit links + top-k similar-note neighbors + vector-discovered cross-document
   connections (both connecting quotes + pages kept as evidence). Rebuilt after each ingest
   batch and by the periodic `evolve` job — the graph refines itself with no user action.
 - `compose.yml` runs **brain** against the shared GPU ollama (needs

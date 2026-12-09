@@ -25,7 +25,7 @@ What it does
 - **Breaks papers down** — an automatic drill produces parts labelled ``idea``,
   ``method``, ``metric``, ``result``, ``related-work``, ``claim``, ``question``.
 - **Finds cross-document connections** — chunk-level vector search with both quotes
-  and page numbers as evidence, plus wikilinks and tag links.
+  and page numbers as evidence, plus explicit ``[[...]]`` links and tag links.
 - **Evolves** — links are rebuilt after every ingest and on a periodic job.
 - **Speaks MCP** — one stdio server per knowledge graph; tools and resources for
   search, notes, and a deterministic ``domain_overview`` map of the corpus.

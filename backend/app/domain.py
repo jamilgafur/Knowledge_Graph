@@ -77,7 +77,7 @@ def overview(limit: int = 50) -> dict:
     for r in db.q(
         "SELECT e.weight, e.evidence, a.title AS atitle, b.title AS btitle"
         " FROM edges e JOIN notes a ON a.id=e.src_note JOIN notes b ON b.id=e.dst_note"
-        " WHERE e.kind='xdoc' ORDER BY e.weight DESC LIMIT 15"
+        " WHERE e.kind='related' ORDER BY e.weight DESC LIMIT 15"
     ):
         ev = json.loads(r["evidence"] or "{}")
         connections.append(

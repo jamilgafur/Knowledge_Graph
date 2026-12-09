@@ -180,15 +180,15 @@ async def rebuild_communities() -> dict:
 
 
 async def predict_links() -> dict:
-    """Link prediction: Adamic-Adar candidates -> one batched LLM judge -> 'inferred' edges.
-    Inferred edges are rewritten wholesale each run, so an over-eager guess never persists
+    """Link prediction: Adamic-Adar candidates -> one batched LLM judge -> guessed edges.
+    Guessed edges are rewritten wholesale each run, so an over-eager guess never persists
     past the next consolidation — but the old set is deleted only together with the new
     writes (a judge failure must not erase the previous guesses), and a guess never clobbers
     a relation an LLM actually read from a source. Returns counts for the audit trail."""
     candidates = adamic_adar(_load_edges(), top_k=MAX_CANDIDATES)
     if not candidates:
         with db.conn() as c:
-            c.execute("DELETE FROM edges WHERE kind='inferred' OR is_inferred=1")
+            c.execute("DELETE FROM edges WHERE kind='guessed' OR is_inferred=1")
         return {"candidates": 0, "inferred_edges": 0}
     meta = {r["id"]: (r["title"], r["slug"]) for r in db.q("SELECT id, title, slug FROM notes WHERE stale=0")}
     lines = [
@@ -208,7 +208,7 @@ async def predict_links() -> dict:
     written = 0
     with db.conn() as c:
         # swap old guesses for new ones in ONE transaction: either both happen or neither
-        c.execute("DELETE FROM edges WHERE kind='inferred' OR is_inferred=1")
+        c.execute("DELETE FROM edges WHERE kind='guessed' OR is_inferred=1")
         for v in verdicts if isinstance(verdicts, list) else []:
             try:
                 i = int(v.get("i"))
@@ -253,7 +253,7 @@ async def predict_links() -> dict:
 
 async def run(job) -> None:
     """One consolidation pass: the community layer first (it survives even when link
-    prediction fails), then inferred links. Counts land in the audit trail."""
+    prediction fails), then guessed links. Counts land in the audit trail."""
     job.progress(0.1, "detecting communities")
     comm = await rebuild_communities()
     job.progress(0.6, "predicting links")
@@ -262,5 +262,5 @@ async def run(job) -> None:
     enr = await enrichmod.enrich()  # external concept layer (Wikipedia) — network, never fatal
     audit("system", "consolidate", "", {**comm, **links, **enr})
     job.progress(
-        1.0, f"consolidated: {comm['communities']} communities, {links['inferred_edges']} inferred links"
+        1.0, f"consolidated: {comm['communities']} communities, {links['inferred_edges']} guessed links"
     )

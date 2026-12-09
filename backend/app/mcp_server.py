@@ -106,7 +106,7 @@ TOOLS = [
     {
         "name": "find_connections",
         "description": "Find the sources this note connects to and why: vector-discovered "
-        "cross-document links, wikilinks and semantic neighbors, each with source file, page "
+        "cross-document links, explicit [[...]] links and similar notes, each with source file, page "
         "and (where the vector index found them) the connecting quotes. Use this to gather "
         "references for a claim.",
         "inputSchema": {"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]},
@@ -130,7 +130,7 @@ TOOLS = [
         "name": "expand_neighborhood",
         "description": "The subgraph around a note up to N hops as readable Markdown triplets "
         "(subject —[relation weight]-> object) with evidence quotes where the graph has them. "
-        "relations filters edge kinds (e.g. only wikilink or a typed predicate).",
+        "relations filters edge kinds (e.g. only link or a typed predicate).",
         "inputSchema": {
             "type": "object",
             "properties": {

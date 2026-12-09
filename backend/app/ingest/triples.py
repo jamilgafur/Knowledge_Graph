@@ -18,7 +18,7 @@ from ..ollama_client import chat
 
 MAX_CONTENT = 8000
 MAX_TRIPLES = 12
-BASE_KINDS = {"wikilink", "semantic", "xdoc", "usage", "inferred"}  # system-computed, not for reuse
+BASE_KINDS = {"link", "similar", "related", "used-together", "guessed"}  # system-computed, not for reuse
 # LLMs answer "no relation" in many costumes; none of them may become a predicate
 NO_RELATION = {"null", "none", "na", "n_a", "no_relation", "norelation", "no", "related_nothing"}
 
@@ -85,7 +85,7 @@ def parse_triples(raw: str) -> list[dict]:
 def resolve_triples(triples: list[dict], node_ids: dict[str, int]) -> list[dict]:
     """Pure: keep only triples whose subject/object match a known node (case-insensitive
     title -> id map), drop self-loops and duplicates. Links never dangle — same rule as
-    wikilinks."""
+    explicit links ([[...]])."""
     out, seen = [], set()
     for t in triples:
         src = node_ids.get(t["subject"].lower())

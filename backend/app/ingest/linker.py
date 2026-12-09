@@ -1,5 +1,6 @@
-"""Edge computation: explicit wikilinks + semantic similarity neighbors + cross-document
-connections discovered by the vector index (each with the connecting quotes + pages)."""
+"""Edge computation: explicit links ([[...]], kind `link`) + similarity neighbors (`similar`)
++ cross-document connections discovered by the vector index (`related`, each with the
+connecting quotes + pages)."""
 
 from __future__ import annotations
 
@@ -27,10 +28,10 @@ def rebuild_wikilink_edges() -> int:
             target = m.group(1).strip().lower()
             dst = by_title.get(target) or by_slug.get(target.replace(" ", "-"))
             if dst and dst != n["id"]:
-                rows.append((n["id"], dst, "wikilink", 1.0, m.group(1)))
+                rows.append((n["id"], dst, "link", 1.0, m.group(1)))
     with db.conn() as c:
         # delete + re-insert in ONE transaction: readers never see a half-rebuilt edge set
-        c.execute("DELETE FROM edges WHERE kind='wikilink'")
+        c.execute("DELETE FROM edges WHERE kind='link'")
         c.executemany(
             "INSERT OR IGNORE INTO edges(src_note, dst_note, kind, weight, evidence) VALUES (?,?,?,?,?)", rows
         )
@@ -45,7 +46,7 @@ def rebuild_semantic_edges() -> int:
     notes = db.q("SELECT id FROM notes WHERE stale=0")
     seen: set[tuple[int, int]] = set()
     with db.conn() as c:
-        c.execute("DELETE FROM edges WHERE kind='semantic'")
+        c.execute("DELETE FROM edges WHERE kind='similar'")
         for n in notes:
             vec_rows = c.execute("SELECT embedding FROM vec_notes WHERE rowid=?", (n["id"],)).fetchall()
             if not vec_rows:
@@ -67,7 +68,7 @@ def rebuild_semantic_edges() -> int:
                     c.execute(
                         "INSERT OR REPLACE INTO edges(src_note, dst_note, kind, weight, evidence)"
                         " VALUES (?,?,?,?,?)",
-                        (a, b, "semantic", round(sim, 4), f"cosine {sim:.3f}"),
+                        (a, b, "similar", round(sim, 4), f"cosine {sim:.3f}"),
                     )
                     seen.add((a, b))  # each undirected pair is visited from both notes
     return len(seen)
@@ -88,7 +89,7 @@ def rebuild_xdoc_edges() -> int:
     note_of_file = {d["file_id"]: d["note_id"] for d in docs}
     best: dict[tuple[int, int], dict] = {}
     with db.conn() as c:
-        c.execute("DELETE FROM edges WHERE kind='xdoc'")
+        c.execute("DELETE FROM edges WHERE kind='related'")
         for d in docs:
             seeds = c.execute(
                 # retrievable units only (children): parents carry no vectors to seed from
@@ -130,7 +131,7 @@ def rebuild_xdoc_edges() -> int:
                     }
         c.executemany(
             "INSERT OR REPLACE INTO edges(src_note, dst_note, kind, weight, evidence) VALUES (?,?,?,?,?)",
-            [(a, b, "xdoc", round(v["sim"], 4), json.dumps(v)[:900]) for (a, b), v in best.items()],
+            [(a, b, "related", round(v["sim"], 4), json.dumps(v)[:900]) for (a, b), v in best.items()],
         )
     return len(best)
 
@@ -138,9 +139,9 @@ def rebuild_xdoc_edges() -> int:
 def rebuild_all() -> dict[str, int]:
     """Recompute every edge kind. One call site per rebuild so the kinds never drift apart."""
     return {
-        "wikilink": rebuild_wikilink_edges(),
-        "semantic": rebuild_semantic_edges(),
-        "xdoc": rebuild_xdoc_edges(),
+        "link": rebuild_wikilink_edges(),
+        "similar": rebuild_semantic_edges(),
+        "related": rebuild_xdoc_edges(),
     }
 
 
@@ -162,7 +163,7 @@ def connections(note_id: int) -> list[dict]:
         try:
             d["evidence"] = json.loads(raw)
         except ValueError:
-            d["evidence"] = raw  # wikilink/semantic evidence is plain text
+            d["evidence"] = raw  # link/similar evidence is plain text
         out.append(d)
     return out
 

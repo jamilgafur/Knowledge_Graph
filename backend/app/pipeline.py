@@ -204,7 +204,7 @@ async def evolve(job: Job) -> None:
     job.progress(0.8, "mining patterns")
     pat = patmod.refresh()  # recurring claim chains across documents (pure graph mining)
     audit("system", "edges_rebuilt", "", {**counts, **usage, **pat, "after": "evolve"})
-    job.progress(1.0, f"graph evolved: {sum(counts.values())} edges, {usage['usage_edges']} usage")
+    job.progress(1.0, f"graph evolved: {sum(counts.values())} edges, {usage['usage_edges']} used-together")
 
 
 async def ingest_one(folder: dict, rel: str, info: dict) -> None:

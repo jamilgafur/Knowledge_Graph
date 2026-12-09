@@ -139,7 +139,7 @@ if vec:
     slug_of = {r["id"]: r["slug"] for r in db.q("SELECT id, slug FROM notes")}
     pairs = {
         tuple(sorted((slug_of[e["src_note"]], slug_of[e["dst_note"]])))
-        for e in db.q("SELECT src_note, dst_note FROM edges WHERE kind='semantic'")
+        for e in db.q("SELECT src_note, dst_note FROM edges WHERE kind='similar'")
     }
     check("semantic edge at cosine 0.85", ("cos-a", "cos-b") in pairs)
     check("no semantic edge below threshold", not pairs - {("cos-a", "cos-b")})
@@ -149,11 +149,21 @@ if vec:
     from app.ingest import linker
 
     xdoc_docs = {
-        "xdoc-a": ("xdoc-a.md", 1, "the raman 2D band marks monolayer graphene", [1.0] + [0.0] * 767),
+        "related-a": ("related-a.md", 1, "the raman 2D band marks monolayer graphene", [1.0] + [0.0] * 767),
         # cosine(a,b)~0.73: above threshold_xdoc_edge (0.72) but under the note-level 0.75
         # bar on purpose — only the lower cross-document bar lets this passage link through
-        "xdoc-b": ("xdoc-b.md", 7, "2D band in raman of monolayer graphene", [0.73, 0.6834] + [0.0] * 766),
-        "xdoc-c": ("xdoc-c.md", 3, "a recipe for tomato soup with basil", [0.0, 0.0, 1.0] + [0.0] * 765),
+        "related-b": (
+            "related-b.md",
+            7,
+            "2D band in raman of monolayer graphene",
+            [0.73, 0.6834] + [0.0] * 766,
+        ),
+        "related-c": (
+            "related-c.md",
+            3,
+            "a recipe for tomato soup with basil",
+            [0.0, 0.0, 1.0] + [0.0] * 765,
+        ),
     }
     xnote = {}
     for slug, (path, page, text, vec_v) in xdoc_docs.items():
@@ -170,23 +180,25 @@ if vec:
     made = linker.rebuild_xdoc_edges()
     xpairs = {
         tuple(sorted((xnote[e["src_note"]], xnote[e["dst_note"]])))
-        for e in db.q("SELECT src_note, dst_note FROM edges WHERE kind='xdoc'")
+        for e in db.q("SELECT src_note, dst_note FROM edges WHERE kind='related'")
     }
-    check("vector index finds the cross-document link", ("xdoc-a", "xdoc-b") in xpairs)
-    check("unrelated document stays unconnected", not any("xdoc-c" in p for p in xpairs))
+    check("vector index finds the cross-document link", ("related-a", "related-b") in xpairs)
+    check("unrelated document stays unconnected", not any("related-c" in p for p in xpairs))
     check("one connection per document pair", made == 1)
-    ev = json.loads(db.one("SELECT evidence FROM edges WHERE kind='xdoc'")["evidence"])
+    ev = json.loads(db.one("SELECT evidence FROM edges WHERE kind='related'")["evidence"])
     check(
         "connection carries both quotes + pages as evidence",
         "graphene" in ev["a"]["quote"]
         and "graphene" in ev["b"]["quote"]
         and sorted([ev["a"]["page"], ev["b"]["page"]]) == [1, 7],
     )
-    anid = db.one("SELECT id FROM notes WHERE slug='xdoc-a'")["id"]
+    anid = db.one("SELECT id FROM notes WHERE slug='related-a'")["id"]
     conn = linker.connections(anid)
     check(
         "connections() returns a citable reference",
-        any(c["slug"] == "xdoc-b" and c["path"] == "xdoc-b.md" and c["kind"] == "xdoc" for c in conn),
+        any(
+            c["slug"] == "related-b" and c["path"] == "related-b.md" and c["kind"] == "related" for c in conn
+        ),
     )
 
 # --- the evolve job path must run: this is what keeps the graph evolving on its own ---
@@ -196,7 +208,7 @@ from app.pipeline import dispatch  # noqa: E402
 asyncio.run(dispatch("evolve", {}, Job("smoke-evolve")))
 check(
     "evolve job recomputes connections",
-    db.one("SELECT COUNT(*) AS n FROM edges WHERE kind='xdoc'")["n"] == 1,
+    db.one("SELECT COUNT(*) AS n FROM edges WHERE kind='related'")["n"] == 1,
 )
 
 # --- retrieval must not surface chunks of vanished sources ---
@@ -556,7 +568,7 @@ for _ in range(2):  # two separate searches co-surfacing the same pair = two eve
 adapt.record("view", _sls[:1])
 _st = adapt.adapt()
 check("usage signals are recorded", _st["signals"] >= 5 and _st["engaged_notes"] == 2)
-_u = db.q("SELECT * FROM edges WHERE kind='usage'")
+_u = db.q("SELECT * FROM edges WHERE kind='used-together'")
 check("repeated co-engagement forges a usage edge", len(_u) == 1)
 check(
     "usage edge carries its evidence",
@@ -570,7 +582,7 @@ db.run("UPDATE signals SET created_at='2020-01-01 00:00:00+00:00'")  # age the a
 _st2 = adapt.adapt()
 check(
     "the graph forgets stale usage",
-    _st2["usage_edges"] == 0 and not db.q("SELECT 1 FROM edges WHERE kind='usage'"),
+    _st2["usage_edges"] == 0 and not db.q("SELECT 1 FROM edges WHERE kind='used-together'"),
 )
 _all = [r["slug"] for r in db.q("SELECT slug FROM notes")]
 adapt.record("search_hit", _all)  # one oversized event: pair expansion must stay bounded

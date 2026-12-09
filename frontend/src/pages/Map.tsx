@@ -11,7 +11,7 @@ const TABS = ['Graph', 'Communities', 'Neighborhood', 'Outline', 'Local graph'] 
 type Tab = (typeof TABS)[number];
 
 // link kinds the system computes (wholesale-rebuilt) — anything else is a typed relation
-const BASE_KINDS = new Set(['wikilink', 'semantic', 'xdoc', 'usage']);
+const BASE_KINDS = new Set(['link', 'similar', 'related', 'used-together', 'guessed']);
 const RING_R = [0, 150, 270]; // ego-graph ring radius per hop
 const EGO_CAP = 24; // beyond this the ego net is the old hairball again
 const REL_RE = /^- (.+?) —\[(.+?) ([\d.]+)\]→ (.*)$/;

@@ -16,7 +16,7 @@ SUGGEST_FLOOR = 0.1  # below threshold but within this much: keep the candidate 
 
 def decide(match_kind: str, sim: float, threshold: float) -> str:
     """Pure: verdict for one resolved term. 'auto' = promote the claim to an edge right away,
-    'review' = leave it proposed. Exact matches are certain by the wikilink rule (links never
+    'review' = leave it proposed. Exact matches are certain by the explicit-link rule (links never
     dangle); fuzzy ones must clear the calibrated bar."""
     if match_kind == "exact":
         return "auto"

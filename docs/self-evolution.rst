@@ -40,8 +40,8 @@ What ``adapt()`` does, deterministically (signals in, edges out):
 Where you see it
 ----------------
 
-- **Map page** — ``usage`` relations show up in the Neighborhood view alongside
-  wikilink/semantic/xdoc: notes people keep using together are linked.
+- **Map page** — ``used-together`` relations show up in the Neighborhood view alongside
+  link/similar/related: notes people keep using together are linked.
 - **Domain map** (``GET /api/domain`` / MCP ``domain_overview``) — a ``usage``
   block: the notes currently being used most (with view/search/cite counts) and
   the queries pulling them up. This is the "what is hot right now" orientation
@@ -84,12 +84,12 @@ while the graph is idle — the equivalent of a sleep-consolidation cycle:
   whole corpus instead of single-fact lookups.
 - **link prediction** — Adamic-Adar finds note pairs that share neighbors but
   have no direct edge; one batched LLM call judges which are real, and the
-  confirmed ones are written as ``inferred`` edges (``is_inferred=1``, evidence
-  records the shared neighbors and the rationale). Inferred edges are rewritten
+  confirmed ones are written as ``guessed`` edges (``is_inferred=1``, evidence
+  records the shared neighbors and the rationale). Guessed edges are rewritten
   wholesale each run: a bad guess never survives the next consolidation.
 
 Typed and committed edges survive the wholesale rebuilds of the computed kinds
-(``wikilink``/``semantic``/``xdoc``/``usage``), which only replace their own.
+(``link``/``similar``/``related``/``used-together``), which only replace their own.
 
 Writing facts from a conversation
 ---------------------------------

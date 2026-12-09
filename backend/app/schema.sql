@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS note_tags (
 CREATE TABLE IF NOT EXISTS edges (
   src_note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   dst_note INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL,                  -- wikilink | semantic | xdoc | usage | inferred | <typed predicate>
+  kind TEXT NOT NULL,                  -- link | similar | related | used-together | guessed | <typed predicate>
   weight REAL DEFAULT 1.0,
   evidence TEXT DEFAULT '',
   confidence REAL DEFAULT 1.0,         -- extraction certainty + corroboration count

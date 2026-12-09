@@ -23,7 +23,7 @@ DB = tempfile.mktemp(suffix=".db")
 Q_EDGES = (
     "SELECT e.weight, e.evidence, a.title, b.title FROM edges e "
     "JOIN notes a ON a.id=e.src_note JOIN notes b ON b.id=e.dst_note "
-    "WHERE e.kind='xdoc' ORDER BY e.weight DESC LIMIT 15"
+    "WHERE e.kind='related' ORDER BY e.weight DESC LIMIT 15"
 )
 Q_NOTES = "SELECT * FROM notes ORDER BY created_at DESC, id LIMIT 50"
 
@@ -46,7 +46,7 @@ def build() -> None:
     )
     c.executemany(
         "INSERT INTO edges(src_note, dst_note, kind, weight, evidence) VALUES (?,?,?,?,?)",
-        [(i % 5000, (i * 7) % 5000, "xdoc", (i % 100) / 100, '{"a":"' + "quote text " * 20 + '"}') for i in range(50000)],
+        [(i % 5000, (i * 7) % 5000, "related", (i % 100) / 100, '{"a":"' + "quote text " * 20 + '"}') for i in range(50000)],
     )
     c.commit()
     c.close()
